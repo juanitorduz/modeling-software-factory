@@ -6,10 +6,23 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 ROLES = ROOT / "factory" / "roles"
 SKILL = ROOT / ".claude" / "skills" / "factory" / "SKILL.md"
-# harness folder -> (allowed frontmatter keys, the key that lists skills)
+# harness folder -> (allowed frontmatter keys, the key that lists skills, the key that sets the effort)
 HARNESSES = {
-    ".claude": ({"name", "description", "tools", "model", "skills"}, "skills"),
-    ".omp": ({"name", "description", "tools", "model", "thinking-level", "autoloadSkills"}, "autoloadSkills"),
+    ".claude": ({"name", "description", "tools", "model", "effort", "skills"}, "skills", "effort"),
+    ".omp": (
+        {"name", "description", "tools", "model", "thinking-level", "autoloadSkills"},
+        "autoloadSkills",
+        "thinking-level",
+    ),
+}
+# role -> (model, effort), the same in both harnesses
+MODEL_EFFORT = {
+    "intake": ("fable", "high"),
+    "spec-writer": ("opus", "xhigh"),
+    "builder": ("opus", "xhigh"),
+    "reviewer-code": ("opus", "high"),
+    "reviewer-modeling": ("opus", "high"),
+    "reviewer-security": ("opus", "high"),
 }
 SKILLS = {
     "intake": [],
@@ -35,57 +48,66 @@ STALE = [
 ]
 
 
-def names(folder):
+type Meta = dict[str, str | list[str]]
+
+
+def names(folder: Path) -> list[str]:
     return sorted(p.stem for p in folder.glob("*.md"))
 
 
-def parse(path):
+def parse(path: Path) -> tuple[Meta, str]:
     """Return (frontmatter dict, body). A value is a string, or a list for `- item` lines and `[a, b]`."""
     lines = path.read_text().splitlines()
     assert lines[0] == "---", path
     end = lines.index("---", 1)
-    meta, key = {}, None
+    meta: Meta = {}
+    items: list[str] | None = None  # the list that `- item` lines extend
     for line in lines[1:end]:
         if line.startswith("  - "):
-            meta[key].append(line[4:].strip())
+            assert items is not None, path
+            items.append(line[4:].strip())
             continue
         key, _, value = line.partition(":")
         value = value.strip()
+        items = None
         if value.startswith("[") and value.endswith("]"):
-            value = [v.strip() for v in value[1:-1].split(",") if v.strip()]
-        meta[key] = value if value != "" else []
+            meta[key] = [v.strip() for v in value[1:-1].split(",") if v.strip()]
+        elif value:
+            meta[key] = value
+        else:
+            meta[key] = items = []
     return meta, "\n".join(lines[end + 1:])
 
 
-def claude_skill(name):
+def claude_skill(name: str) -> str:
     return ("ponytail:" if name.startswith("ponytail") else "mattpocock-skills:") + name
 
 
 class PromptTests(unittest.TestCase):
-    def test_wrappers_match_roles(self):
+    def test_wrappers_match_roles(self) -> None:
         roles = names(ROLES)
         self.assertEqual(roles, sorted(SKILLS))
-        for harness, (allowed, skills_key) in HARNESSES.items():
+        for harness, (allowed, skills_key, effort_key) in HARNESSES.items():
             folder = ROOT / harness / "agents"
             self.assertEqual(names(folder), roles, harness)
             for role in roles:
                 with self.subTest(harness=harness, role=role):
                     meta, body = parse(folder / (role + ".md"))
                     self.assertEqual(meta["name"], role)
-                    self.assertIn("`factory/roles/%s.md`" % role, body)
+                    self.assertIn(f"`factory/roles/{role}.md`", body)
                     self.assertLessEqual(set(meta), allowed)
-                    self.assertEqual(meta["model"], "fable" if role == "intake" else "opus")
+                    self.assertEqual((meta["model"], meta.get(effort_key)), MODEL_EFFORT[role])
                     want, tools = SKILLS[role], TOOLS[role]
                     if harness == ".claude":
                         want = [claude_skill(s) for s in want]
                     else:
                         tools = [t.lower() for t in tools]
-                    self.assertEqual([t.strip() for t in meta["tools"].split(",")], tools)
+                    tools_line = meta["tools"]
+                    assert isinstance(tools_line, str), tools_line
+                    self.assertEqual([t.strip() for t in tools_line.split(",")], tools)
                     self.assertEqual(meta.get(skills_key, []), want)
-                    if harness == ".omp":
-                        self.assertEqual(meta.get("thinking-level"), "high")
 
-    def test_no_stale_text(self):
+    def test_no_stale_text(self) -> None:
         files = [SKILL] + sorted(ROLES.glob("*.md"))
         for harness in HARNESSES:
             files += sorted((ROOT / harness / "agents").glob("*.md"))

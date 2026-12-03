@@ -31,10 +31,10 @@ differ, it names both.
 create (script)       → job folder, issue.md, and the worktree on a new job branch from <base_remote>/<base_branch>
 intake (fable)        → ACCEPT (scope possibly changed) | NEEDS-INFO | REJECT, posted as an issue comment
                         ACCEPT sets the reviewers: code, plus one per surface intake names
-spec-writer (opus)    → spec.md, with the test scope the gate runs
-builder (opus)        → commits, build.md, pr.md; nothing leaves the machine
+spec-writer (opus, xhigh) → spec.md, with the test scope the gate runs
+builder (opus, xhigh)  → commits, build.md, pr.md; nothing leaves the machine
 gate (script)         → protected paths, checks.sh, the test command on the spec's test scope; FAIL → builder gets the log, no reviewers spawned
-reviewers (opus)      → parallel, WAIT FOR ALL; CHANGES → builder → gate → reviewers
+reviewers (opus, high) → parallel, WAIT FOR ALL; CHANGES → builder → gate → reviewers
 needs-human (script)  → decision.md READY or ESCALATE; pushes the job branch, opens or updates
                         the draft PR, labels the issue. A human reads the PR and merges it.
 ```
@@ -93,7 +93,8 @@ them. Never assume a label's name.
 
 One agent per role: `intake`, `spec-writer`, `builder`, `reviewer-code`,
 `reviewer-modeling`, `reviewer-security`. Each has a wrapper in both harnesses
-that sets its model and its skills, so never pass a model.
+that sets its model, its effort level and its skills, so never pass a model or
+an effort level.
 
 - **Claude Code**: the Agent tool, in the background, with
   `subagent_type: <role>` and the prompt below.

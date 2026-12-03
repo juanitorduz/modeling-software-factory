@@ -61,7 +61,9 @@ GPLv3 files would end up inside your package.
 - Claude Code 2.1.257 or later, or omp 19 or later.
 - The `ponytail` and `mattpocock-skills` plugins, installed in each harness
   you use. The agents load their skills at run time.
-- `python3` 3.9 or later. The scripts use only the standard library.
+- [`uv`](https://docs.astral.sh/uv/). The two scripts run through it on Python
+  3.12 or later. uv finds or downloads a fitting interpreter, so the system
+  `python3` does not matter. The scripts use only the standard library.
 - `git`, and an authenticated [`gh`](https://cli.github.com/) that can push to
   the repo that takes your branches.
 - In the project: a hook runner, `pre-commit` or `prek`, and a test runner.
@@ -221,14 +223,16 @@ factory/dashboard.html            the board
 factory/LICENSE                   the GPLv3 text that travels with the copied files
 factory/README.md                 a notice that names the paths the license covers
 tests/                            unit tests for the scripts and prompts, template only
-pyproject.toml  uv.lock           the uv environment for the tests, template only
-.github/workflows/ci.yml          runs the unit tests on pull requests, template only
+pyproject.toml  uv.lock           the uv environment for the tests, ruff and ty; template only
+.github/workflows/ci.yml          lint, type check and unit tests on pull requests; template only
 INSTALL.md                        instructions for the installing agent
 ```
 
 The roles are `intake`, `spec-writer`, `builder`, `reviewer-code`,
-`reviewer-modeling` and `reviewer-security`. Intake runs on Fable and every
-other role on Opus.
+`reviewer-modeling` and `reviewer-security`. Each runs on a fixed model and
+effort level, in both harnesses: intake on Fable at high effort, the
+spec-writer and the builder on Opus at extra-high effort, and the three
+reviewers on Opus at high effort.
 
 ## Safety
 
@@ -247,14 +251,18 @@ other role on Opus.
 ## Development
 
 ```bash
+uv run ruff check
+uv run ty check factory/bin/job factory/bin/gate tests
 uv run python -m unittest discover tests
 ```
 
-This runs the unit tests of the two scripts and the prompts. The environment
-has no dependencies, because the scripts use only the standard library.
-`.python-version` pins 3.9, the oldest Python the scripts support.
-CI runs `uv run python -m unittest discover tests -v` on Python 3.9 and 3.13,
-for every pull request and for pushes to `main`.
+These lint, type-check and run the unit tests of the two scripts and the
+prompts. ruff's ANN rules make a missing type hint a lint error. `ruff format`
+is not used. The environment needs Python 3.12 or later, and
+`.python-version` pins 3.12. Its only dependencies are ruff and ty, in the dev
+group, because the scripts use only the standard library. CI runs the lint and
+type checks once, and the unit tests on Python 3.12 and 3.14, for every pull
+request and for pushes to `main`.
 
 ## License and attribution
 
