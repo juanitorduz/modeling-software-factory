@@ -90,3 +90,40 @@ Review file: `2026-12-03-modeling-software-factory-review-3.md`. All 21 findings
 | 20 | Intake does not know the protected paths | Intake rejects such issues. |
 | 21 | The plan carries its history | Moved to this file. |
 
+## Execution
+
+Juan ruled out a scratch repo, so the template was checked with its unit tests and with local checks in temp folders. A whole job on GitHub and the Paseo PR watch were not run.
+
+Found by the local checks, and fixed:
+
+- The first push rules ended at the branch name, so `git push origin main --force` and `git push origin main 2>&1` got through. The rules now also match trailing arguments, `git -C <dir> push`, a `+` refspec and `gh -R <repo> pr merge`.
+- Claude Code started the gate in the background and then waited for it with a `pgrep -f` loop that matched its own shell and never ended. The gate now runs in the foreground in both harnesses, and the install raises Claude Code's ceiling with `BASH_MAX_TIMEOUT_MS`. A 630 second gate passed that way.
+- Under omp the wrapper model `fable` resolves to `claude-fable-5-1`, not 5-2. `opus` resolves to `claude-opus-5-5`.
+
+### Code review of the implementation
+
+Review file: `2026-12-03-modeling-software-factory-code-review.md`. All 20 findings were taken. The fixes are in the commits "fix the code review's findings in job and gate" and "skill and install: next steps for refusals, wider merge rules". They were tested, and not reviewed a second time.
+
+| # | Finding | Fix |
+|---|---|---|
+| 1 | A protected file with a non-ASCII or mixed-case name passes the gate | `git diff -z`, case-insensitive match; tests. |
+| 2 | A `gh` failure in `needs-info → intake` breaks the job | `gh` calls first, rename last; test. |
+| 3 | `job answer` posts and then refuses for concurrency | Slot check before the comment; test. |
+| 4 | A failed label call repeats the public comment | Every move posts its comment last. |
+| 5 | Two `job answer` commands deadlock | Locks are always taken in one order. |
+| 6 | A closed issue with a running job blocks the queue | `job reject` takes any unfinished job; test. |
+| 7 | The worktree guard passes on a pre-install branch | The guard looks for the `factory/` folder; tests. |
+| 8 | `job` pushes whatever branch `job.json` names | Only `factory/*` branches; test. |
+| 9 | Contract rules without a test | Eight tests added, three grown. |
+| 10 | The install's merge-guard check passes with no rule | The check allows two commands; only a deny rule can stop the first. Run in both harnesses. |
+| 11 | The tenth feedback is refused | Newest file by time. |
+| 12 | Tracebacks where a message belongs | One-line errors, exit 2. |
+| 13 | `job create` cannot be retried after a kill | The job folder is made first. |
+| 14 | `SURFACES: Modeling` is accepted on a Mac | Surfaces are lower-cased. |
+| 15 | Two refusals have no next step | Added to `SKILL.md`. |
+| 16 | The deny patterns miss commands | Wider patterns; `gh pr ready` and three more MCP tools ask. |
+| 17 | One failed cleanup stops the queue | That job becomes a `skip` row. |
+| 18 | A PR that became READY still says "not ready" | One comment, "All reviews pass now." This bends decision 9. |
+| 19 | The dashboard command serves to the network | `--bind 127.0.0.1`. |
+| 20 | Repeated text | Removed from `checks.md` and `SKILL.md`. |
+
