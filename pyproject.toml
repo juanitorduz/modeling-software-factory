@@ -1,0 +1,12 @@
+[project]
+name = "modeling-software-factory"
+version = "0.1.0"
+description = "A template for an issue-driven software factory for modeling projects"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { file = "LICENSE" }
+# The scripts and their tests use only the standard library.
+dependencies = []
+
+[tool.uv]
+package = false
