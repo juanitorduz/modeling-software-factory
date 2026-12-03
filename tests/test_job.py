@@ -12,6 +12,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
+
+type Json = dict[str, Any]  # an issue, a PR or a job, as JSON data
 
 ROOT = Path(__file__).resolve().parents[1]
 # The complete set of gh calls job may make (Contracts).
@@ -24,7 +27,7 @@ REMOTE_GIT = {"fetch", "push", "pull"}
 _count = [0]
 
 
-def sh(*cmd, cwd):
+def sh(*cmd: str, cwd: str | Path) -> str:
     return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
@@ -32,7 +35,7 @@ class Factory:
     """A temp git repo with a copy of factory/, the job module loaded from it,
     and a recorder in place of job.run."""
 
-    def __init__(self, test, remotes=None, **config):
+    def __init__(self, test: unittest.TestCase, remotes: dict[str, str] | None = None, **config: str | int) -> None:
         self.tmp = Path(tempfile.mkdtemp()).resolve()
         test.addCleanup(self.close)
         self.repo = self.tmp / "proj"
@@ -47,7 +50,7 @@ class Factory:
         cfg.update({"worktree_root": str(self.tmp / "wt"), "concurrency": 3}, **config)
         path.write_text(json.dumps(cfg))
         self.base = cfg["base_branch"]
-        base_ref = "refs/remotes/{}/{}".format(cfg["base_remote"], self.base)
+        base_ref = f"refs/remotes/{cfg['base_remote']}/{self.base}"
         sh("git", "init", "-q", "-b", self.base, cwd=self.repo)
         for key, value in (("user.name", "t"), ("user.email", "t@example.com"), ("commit.gpgsign", "false")):
             sh("git", "config", key, value, cwd=self.repo)
@@ -58,41 +61,45 @@ class Factory:
         # The fetch is faked, so the remote-tracking ref is made by hand.
         sh("git", "update-ref", base_ref, "HEAD", cwd=self.repo)
 
-        self.env = os.environ.get("GH_REPO")
+        # Loading job sets GH_REPO and, under `uv run`, takes the virtual environment out of the process environment.
+        self.env = {key: os.environ.get(key) for key in ("GH_REPO", "VIRTUAL_ENV", "PATH")}
         _count[0] += 1
-        loader = importlib.machinery.SourceFileLoader("factory_job_%d" % _count[0],
+        loader = importlib.machinery.SourceFileLoader(f"factory_job_{_count[0]}",
                                                       str(self.repo / "factory" / "bin" / "job"))
-        self.job = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        self.job: Any = importlib.util.module_from_spec(spec)  # a script loaded by path: no static type
         loader.exec_module(self.job)
         self.real_run = self.job.run
         self.job.run = self.run
 
         self.user = "juan"
-        self.calls = []  # (argv, GH_REPO at the time)
-        self.issues = {}
-        self.prs = {}
+        self.calls: list[tuple[list[str], str | None]] = []  # (argv, GH_REPO at the time)
+        self.issues: dict[int, Json] = {}
+        self.prs: dict[int, Json] = {}
         self.pull_ok = True
         self.clock = 0
-        self.fail = []  # argv prefixes; each makes the next matching call fail once
+        self.fail: list[tuple[str, ...]] = []  # argv prefixes; each makes the next matching call fail once
 
-    def close(self):
+    def close(self) -> None:
         for f in self.job._locks.values():
             f.close()
-        if self.env is None:
-            os.environ.pop("GH_REPO", None)
-        else:
-            os.environ["GH_REPO"] = self.env
+        for key, value in self.env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
         shutil.rmtree(self.tmp)
 
     # ---- The recorder ----
 
-    def run(self, cmd, cwd=None, check=True):
+    def run(self, cmd: list[str], cwd: str | Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
         self.calls.append((list(cmd), os.environ.get("GH_REPO")))
         for prefix in self.fail:
             if tuple(cmd[:len(prefix)]) == prefix:
                 self.fail.remove(prefix)
                 if check:
-                    raise self.job.Refused("`%s` failed: no network" % " ".join(cmd))
+                    raise self.job.Refused(f"`{' '.join(cmd)}` failed: no network")
                 return subprocess.CompletedProcess(cmd, 1, "", "no network")
         if cmd[0] == "gh":
             return subprocess.CompletedProcess(cmd, 0, self.gh(cmd[1:]), "")
@@ -103,12 +110,15 @@ class Factory:
             return subprocess.CompletedProcess(cmd, code, "", "fatal: Not possible to fast-forward" if code else "")
         return self.real_run(cmd, cwd=cwd or self.job.REPO, check=check)
 
-    def gh(self, a):
-        def opt(name):
+    def gh(self, a: list[str]) -> str:
+        def opt(name: str) -> str | None:
             return a[a.index(name) + 1] if name in a else None
 
-        def pick(obj):  # only the fields the command asked for
-            return {k: obj[k] for k in opt("--json").split(",")}
+        def arg(name: str) -> str:
+            return a[a.index(name) + 1]
+
+        def pick(obj: Json) -> Json:  # only the fields the command asked for
+            return {k: obj[k] for k in arg("--json").split(",")}
 
         key = tuple(a[:2])
         if key == ("api", "user"):
@@ -117,19 +127,19 @@ class Factory:
             assert opt("--assignee") == "@me", a
             return json.dumps([pick(i) for i in self.issues.values()
                                if i["state"] == "OPEN"
-                               and opt("--label") in {l["name"] for l in i["labels"]}
+                               and opt("--label") in {lab["name"] for lab in i["labels"]}
                                and self.user in {x["login"] for x in i["assignees"]}])
         if key == ("issue", "view"):
             return json.dumps(pick(self.issues[int(a[2])]))
         if key == ("issue", "comment"):
             self.clock += 1
             self.issues[int(a[2])]["comments"].append(
-                {"author": {"login": self.user}, "body": opt("--body"), "createdAt": "2026-01-01T00:00:%02dZ" % self.clock})
+                {"author": {"login": self.user}, "body": opt("--body"), "createdAt": f"2026-01-01T00:00:{self.clock:02d}Z"})
             return ""
         if key == ("issue", "edit"):
             issue = self.issues[int(a[2])]
             gone = set((opt("--remove-label") or "").split(","))
-            issue["labels"] = [l for l in issue["labels"] if l["name"] not in gone]
+            issue["labels"] = [lab for lab in issue["labels"] if lab["name"] not in gone]
             if opt("--add-label"):
                 issue["labels"].append({"name": opt("--add-label")})
             return ""
@@ -139,7 +149,7 @@ class Factory:
         if key == ("pr", "view"):
             return json.dumps(pick(self.prs[int(a[2])]))
         if key == ("pr", "create"):
-            n = self.add_pr(max(self.prs, default=40) + 1, opt("--head").split(":")[-1], opt("--body"))
+            n = self.add_pr(max(self.prs, default=40) + 1, arg("--head").split(":")[-1], arg("--body"))
             return self.prs[n]["url"] + "\n"
         if key == ("pr", "edit"):
             self.prs[int(a[2])]["body"] = opt("--body")
@@ -150,45 +160,47 @@ class Factory:
         if key == ("pr", "close"):
             self.prs[int(a[2])]["state"] = "CLOSED"
             return ""
-        raise AssertionError("gh call outside the contract: %r" % (a,))
+        raise AssertionError(f"gh call outside the contract: {a!r}")
 
-    def add_pr(self, n, head, body=""):
-        self.prs[n] = {"number": n, "url": "https://github.com/o/r/pull/%d" % n, "state": "OPEN",
+    def add_pr(self, n: int, head: str, body: str = "") -> int:
+        self.prs[n] = {"number": n, "url": f"https://github.com/o/r/pull/{n}", "state": "OPEN",
                        "isDraft": True, "head": head, "body": body, "comments": []}
         return n
 
-    def add_issue(self, n, title="X", labels=("factory",), assignees=("juan",)):
+    def add_issue(self, n: int, title: str = "X", labels: tuple[str, ...] = ("factory",),
+                  assignees: tuple[str, ...] = ("juan",)) -> None:
         self.issues[n] = {
             "number": n, "title": title, "body": "Please add it.", "author": {"login": "ann"},
-            "labels": [{"name": l} for l in labels], "state": "OPEN",
-            "url": "https://github.com/o/r/issues/%d" % n, "comments": [],
+            "labels": [{"name": lab} for lab in labels], "state": "OPEN",
+            "url": f"https://github.com/o/r/issues/{n}", "comments": [],
             "assignees": [{"login": a} for a in assignees],
         }
 
     # ---- Reading the record ----
 
-    def cmds(self, *prefix, since=0):
+    def cmds(self, *prefix: str, since: int = 0) -> list[list[str]]:
         return [c for c, _ in self.calls[since:] if tuple(c[:len(prefix)]) == prefix]
 
-    def labels(self, n):
-        return {l["name"] for l in self.issues[n]["labels"]}
+    def labels(self, n: int) -> set[str]:
+        return {lab["name"] for lab in self.issues[n]["labels"]}
 
-    def queue(self):
+    def queue(self) -> dict[int, list[str]]:
         """`job queue` as {issue number: row}."""
         rows = [line.split("\t") for line in self.ok("queue").splitlines()]
         return {int(r[1]): r for r in rows}
 
-    def state(self, job_id):
+    def state(self, job_id: str) -> Json:
         return json.loads((self.dir(job_id) / "job.json").read_text())
 
-    def dir(self, job_id):
+    def dir(self, job_id: str) -> Path:
         return self.repo / "factory" / "jobs" / job_id
 
     # ---- Driving a job ----
 
-    def cli(self, *args, stdin=""):
+    def cli(self, *args: str, stdin: str = "") -> tuple[str | int | None, str, str]:
         """Run a job command. Returns (exit code, stdout, stderr)."""
-        out, err, code = io.StringIO(), io.StringIO(), 0
+        out, err = io.StringIO(), io.StringIO()
+        code: str | int | None = 0
         old_stdin, sys.stdin = sys.stdin, io.StringIO(stdin)
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -199,42 +211,42 @@ class Factory:
             sys.stdin = old_stdin
         return code, out.getvalue(), err.getvalue()
 
-    def ok(self, *args, stdin=""):
+    def ok(self, *args: str, stdin: str = "") -> str:
         code, out, err = self.cli(*args, stdin=stdin)
-        assert code == 0, "job %s failed: %s" % (" ".join(args), err)
+        assert code == 0, f"job {' '.join(args)} failed: {err}"
         return out
 
-    def create(self, n, title="X"):
+    def create(self, n: int, title: str = "X") -> str:
         self.add_issue(n, title)
         return self.ok("create", str(n)).strip()
 
-    def intake(self, job_id, decision="ACCEPT", surfaces="modeling", rescoped="no"):
+    def intake(self, job_id: str, decision: str = "ACCEPT", surfaces: str = "modeling", rescoped: str = "no") -> None:
         (self.dir(job_id) / "intake.md").write_text(
-            "DECISION: %s\nRESCOPED: %s\nRISK: low\nSURFACES: %s\n\nWhat intake says.\n" % (decision, rescoped, surfaces))
+            f"DECISION: {decision}\nRESCOPED: {rescoped}\nRISK: low\nSURFACES: {surfaces}\n\nWhat intake says.\n")
 
-    def build(self, job_id, status="STATUS: READY"):
+    def build(self, job_id: str, status: str = "STATUS: READY") -> None:
         """What the builder leaves: a commit, build.md and pr.md."""
         wt = self.state(job_id)["worktree"]
         self.clock += 1
-        (Path(wt) / "change.txt").write_text("%d\n" % self.clock)
+        (Path(wt) / "change.txt").write_text(f"{self.clock}\n")
         sh("git", "add", "-A", cwd=wt)
         sh("git", "commit", "-q", "-m", "work", cwd=wt)
         (self.dir(job_id) / "build.md").write_text(status + "\n\n## Blocked\nNeeds a decision.\n")
         (self.dir(job_id) / "pr.md").write_text("## What changed\nThe thing.\n")
 
-    def gate(self, job_id, verdict="PASS"):
+    def gate(self, job_id: str, verdict: str = "PASS") -> None:
         j = self.state(job_id)
         head = sh("git", "rev-parse", "HEAD", cwd=j["worktree"])
-        (self.dir(job_id) / ("round-%d" % j["round"]) / "checks.md").write_text(
-            "GATE: %s\nCOMMIT: %s\n\nlog\n" % (verdict, head))
+        (self.dir(job_id) / f"round-{j['round']}" / "checks.md").write_text(
+            f"GATE: {verdict}\nCOMMIT: {head}\n\nlog\n")
 
-    def review(self, job_id, **verdicts):
+    def review(self, job_id: str, **verdicts: str) -> None:
         j = self.state(job_id)
         for r in j["agents"]["reviewers"]:
-            (self.dir(job_id) / ("round-%d" % j["round"]) / ("review-%s.md" % r)).write_text(
-                "VERDICT: %s\n\n## Summary\n- fine\n" % verdicts.get(r, "PASS"))
+            (self.dir(job_id) / f"round-{j['round']}" / f"review-{r}.md").write_text(
+                f"VERDICT: {verdicts.get(r, 'PASS')}\n\n## Summary\n- fine\n")
 
-    def to_build(self, n, title="X", **intake):
+    def to_build(self, n: int, title: str = "X", **intake: str) -> str:
         job_id = self.create(n, title)
         self.intake(job_id, **intake)
         self.ok("advance", job_id, "spec")
@@ -242,7 +254,7 @@ class Factory:
         self.ok("advance", job_id, "build")
         return job_id
 
-    def round(self, job_id, **verdicts):
+    def round(self, job_id: str, **verdicts: str) -> None:
         """build → gate → review, with the reviews written."""
         self.build(job_id)
         self.ok("advance", job_id, "gate")
@@ -250,7 +262,7 @@ class Factory:
         self.ok("advance", job_id, "review")
         self.review(job_id, **verdicts)
 
-    def to_review(self, n, title="X", **verdicts):
+    def to_review(self, n: int, title: str = "X", **verdicts: str) -> str:
         job_id = self.to_build(n, title)
         self.round(job_id, **verdicts)
         return job_id
@@ -258,7 +270,7 @@ class Factory:
 
 class JobTest(unittest.TestCase):
 
-    def test_walk_every_path(self):
+    def test_walk_every_path(self) -> None:
         f = Factory(self, max_rounds=3)
 
         # Accept to READY, then a person merges the PR on GitHub.
@@ -338,7 +350,7 @@ class JobTest(unittest.TestCase):
             for arg in cmd[2:]:
                 self.assertFalse(arg == f.base or arg.endswith(":" + f.base) or arg.endswith("/" + f.base), cmd)
 
-    def test_worktree_exists_before_intake(self):
+    def test_worktree_exists_before_intake(self) -> None:
         f = Factory(self)
         # The main checkout sits on a feature branch, ahead of the base.
         base = sh("git", "rev-parse", "origin/main", cwd=f.repo)
@@ -354,7 +366,7 @@ class JobTest(unittest.TestCase):
         self.assertEqual(f.cmds("git", "fetch"), [["git", "fetch", "origin", "main"]])
         self.assertIn("--no-track", f.cmds("git", "worktree", "add")[0])
 
-    def test_pr_only_after_reviews(self):
+    def test_pr_only_after_reviews(self) -> None:
         for verdict, first in (("PASS", "READY"), ("CHANGES", "ESCALATE")):
             with self.subTest(first):
                 f = Factory(self, max_rounds=1)
@@ -372,7 +384,7 @@ class JobTest(unittest.TestCase):
                 self.assertEqual((j["stage"], j["pr"]), ("needs-human", 41))
                 self.assertTrue(f.prs[41]["isDraft"])
 
-    def test_pr_reused_after_crash(self):
+    def test_pr_reused_after_crash(self) -> None:
         f = Factory(self)
         job_id = f.to_review(1)
         self.assertIsNone(f.state(job_id)["pr"])
@@ -383,7 +395,7 @@ class JobTest(unittest.TestCase):
         self.assertEqual(f.state(job_id)["pr_url"], "https://github.com/o/r/pull/7")
         self.assertTrue(f.prs[7]["body"].startswith("Closes #1\n"))
 
-    def test_fork_pr_head(self):
+    def test_fork_pr_head(self) -> None:
         f = Factory(self, remotes={"upstream": "https://github.com/pyro-ppl/numpyro.git",
                                    "origin": "git@github.com:juanitorduz/numpyro.git"},
                     base_remote="upstream", push_remote="origin", base_branch="master")
@@ -400,7 +412,7 @@ class JobTest(unittest.TestCase):
         self.assertEqual(f.cmds("git", "push"), [["git", "push", "origin", "factory/001-x"]])
         self.assertTrue(all(repo == "pyro-ppl/numpyro" for cmd, repo in f.calls if cmd[0] == "gh"))
 
-    def test_rescoped_body_says_part_of(self):
+    def test_rescoped_body_says_part_of(self) -> None:
         f = Factory(self)
         for n, rescoped, start in ((1, "yes", "Part of #1\n\n"), (2, "no", "Closes #2\n\n")):
             job_id = f.to_build(n, rescoped=rescoped)
@@ -410,7 +422,7 @@ class JobTest(unittest.TestCase):
             self.assertTrue(body.startswith(start), body)
             self.assertIn("## What changed", body)
 
-    def test_create_needs_label_and_assignee(self):
+    def test_create_needs_label_and_assignee(self) -> None:
         f = Factory(self)
         f.add_issue(1, assignees=("someone-else",))
         f.add_issue(2, labels=())
@@ -425,14 +437,14 @@ class JobTest(unittest.TestCase):
         self.assertEqual(listing[listing.index("--assignee") + 1], "@me")
         self.assertEqual(listing[listing.index("--label") + 1], "factory")
 
-    def test_unknown_surface_refused(self):
+    def test_unknown_surface_refused(self) -> None:
         f = Factory(self)
         job_id = f.create(1)
         f.intake(job_id, surfaces="ui")
         code, _, err = f.cli("advance", job_id, "spec")
         self.assertNotEqual(code, 0)
         for name in ("code", "modeling", "security"):
-            self.assertIn("reviewer-%s.md" % name, err)
+            self.assertIn(f"reviewer-{name}.md", err)
         self.assertEqual(f.state(job_id)["stage"], "intake")
         self.assertEqual(f.cmds("gh", "issue", "comment"), [])
         # A capital letter still names the role file, in lower case.
@@ -440,7 +452,7 @@ class JobTest(unittest.TestCase):
         f.ok("advance", job_id, "spec")
         self.assertEqual(f.state(job_id)["agents"]["reviewers"], ["code", "modeling", "security"])
 
-    def test_feedback_refuses_diverged_branch(self):
+    def test_feedback_refuses_diverged_branch(self) -> None:
         f = Factory(self)
         job_id = f.to_review(1)
         f.ok("advance", job_id, "needs-human")
@@ -455,7 +467,7 @@ class JobTest(unittest.TestCase):
         f.ok("feedback", job_id, stdin="Try again.")
         self.assertEqual(f.state(job_id)["stage"], "build")
 
-    def test_answer_posts_unmarked(self):
+    def test_answer_posts_unmarked(self) -> None:
         f = Factory(self)
         job_id = f.create(1)
         f.intake(job_id, "NEEDS-INFO")
@@ -469,7 +481,7 @@ class JobTest(unittest.TestCase):
         self.assertEqual(repo, "o/r")
         self.assertEqual(f.state(job_id)["stage"], "intake")
 
-    def test_needs_human_labels_and_comments(self):
+    def test_needs_human_labels_and_comments(self) -> None:
         f = Factory(self, max_rounds=1)
 
         ready = f.to_review(1, "Ready")
@@ -522,7 +534,7 @@ class JobTest(unittest.TestCase):
         self.assertIn("The gate failed", f.issues[4]["comments"][-1]["body"])
         self.assertIn("factory:needs-human", f.labels(4))
 
-    def test_job_refuses_linked_worktree_copy(self):
+    def test_job_refuses_linked_worktree_copy(self) -> None:
         f = Factory(self)
         linked = f.tmp / "linked"
         sh("git", "worktree", "add", "-q", "-b", "side", str(linked), cwd=f.repo)
@@ -543,7 +555,7 @@ class JobTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("linked worktree", res.stderr)
 
-    def test_queue_holds_and_answer_waits_for_a_slot(self):
+    def test_queue_holds_and_answer_waits_for_a_slot(self) -> None:
         f = Factory(self, concurrency=1)
         asked = f.create(1, "Asked")
         f.intake(asked, "NEEDS-INFO")
@@ -567,7 +579,7 @@ class JobTest(unittest.TestCase):
         f.ok("answer", asked, stdin="Weekly data.")
         self.assertEqual(f.state(asked)["stage"], "intake")
 
-    def test_gh_failure_leaves_needs_info_movable(self):
+    def test_gh_failure_leaves_needs_info_movable(self) -> None:
         f = Factory(self)
         job_id = f.create(1)
         f.intake(job_id, "NEEDS-INFO")
@@ -586,7 +598,7 @@ class JobTest(unittest.TestCase):
         self.assertEqual(f.state(job_id)["stage"], "intake")
         self.assertEqual([p.name for p in f.dir(job_id).glob("intake*.md")], ["intake-1.md"])
 
-    def test_reject_from_build_frees_the_slot(self):
+    def test_reject_from_build_frees_the_slot(self) -> None:
         f = Factory(self, concurrency=1)
         job_id = f.to_build(1, "Stuck")
         worktree = f.state(job_id)["worktree"]
@@ -606,7 +618,7 @@ class JobTest(unittest.TestCase):
         self.assertEqual(f.queue()[2][0], "new")
         f.ok("create", "2")
 
-    def test_base_branch_in_job_json_is_refused(self):
+    def test_base_branch_in_job_json_is_refused(self) -> None:
         f = Factory(self)
         job_id = f.to_review(1)
         path = f.dir(job_id) / "job.json"
@@ -620,7 +632,7 @@ class JobTest(unittest.TestCase):
         self.assertEqual(f.cmds("gh", "pr"), [])
         self.assertEqual(f.state(job_id)["stage"], "review")
 
-    def test_all_reviews_pass_comment_after_escalate(self):
+    def test_all_reviews_pass_comment_after_escalate(self) -> None:
         f = Factory(self, max_rounds=1)
         job_id = f.to_review(1, modeling="CHANGES")
         f.ok("advance", job_id, "needs-human")
@@ -641,8 +653,16 @@ class JobTest(unittest.TestCase):
             f.ok("feedback", quiet, stdin="One more.")
             f.round(quiet)
 
+    def test_job_runs_through_its_shebang(self) -> None:
+        f = Factory(self)
+        res = subprocess.run([str(f.repo / "factory" / "bin" / "job"), "--help"],
+                             cwd=f.tmp, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Usage:", res.stdout)
+        self.assertIn("job answer <job>", res.stdout)
 
-def first_line(path):
+
+def first_line(path: Path) -> str:
     return path.read_text().split("\n", 1)[0]
 
 

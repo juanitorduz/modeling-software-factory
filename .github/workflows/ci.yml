@@ -9,16 +9,25 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    name: lint and types
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # setup-uv publishes no floating major tag after v7, so the full version is pinned.
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv run ruff check
+      - run: uv run ty check factory/bin/job factory/bin/gate tests
+
   test:
     name: unit tests (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        # 3.9 is the oldest Python the scripts support; 3.13 stands for a current one.
-        python: ["3.9", "3.13"]
+        # 3.12 is the oldest Python the scripts support; 3.14 stands for a current one.
+        python: ["3.12", "3.14"]
     steps:
       - uses: actions/checkout@v7
-      # setup-uv publishes no floating major tag after v7, so the full version is pinned.
       - uses: astral-sh/setup-uv@v10.4.2
       - run: uv run --python ${{ matrix.python }} python -m unittest discover tests -v

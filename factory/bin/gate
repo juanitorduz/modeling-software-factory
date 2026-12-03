@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
 """The deterministic gate: does the job's branch pass the repo's checks?
 
 Usage:
@@ -35,11 +39,23 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import FrameType
+from typing import Any, NoReturn
+
+# `uv run --script` puts this script's own environment first. The project's
+# commands must see the caller's environment instead.
+if os.environ.get("VIRTUAL_ENV") and os.path.realpath(os.environ["VIRTUAL_ENV"]) == os.path.realpath(sys.prefix):
+    del os.environ["VIRTUAL_ENV"]
+    _own_bin = os.path.join(sys.prefix, "bin")
+    os.environ["PATH"] = os.pathsep.join(p for p in os.environ["PATH"].split(os.pathsep) if p != _own_bin)
+
+type Changed = list[tuple[str, str]]  # (status, path) for every file the branch changed
+type Scope = list[tuple[str, list[str]]]  # (scope line, its tokens)
 
 REPO = Path(__file__).resolve().parents[2]
 
 
-def die(msg):
+def die(msg: str) -> NoReturn:
     print(f"gate: {msg}", file=sys.stderr)
     sys.exit(2)
 
@@ -54,7 +70,7 @@ if _common.returncode == 0:
         die(f"this copy is in a linked worktree. Run {_main / 'factory' / 'bin' / 'gate'}")
 
 FACTORY = REPO / "factory"
-CONFIG = json.loads((FACTORY / "config.json").read_text())
+CONFIG: dict[str, Any] = json.loads((FACTORY / "config.json").read_text())
 CHECKS = FACTORY / "checks.sh"
 TAIL = 80
 CHECK_TAIL = 40
@@ -72,11 +88,11 @@ class ScopeError(Exception):
     pass
 
 
-def stop(signum, frame):
+def stop(signum: int, frame: FrameType | None) -> NoReturn:
     sys.exit(128 + signum)  # unwinds through run(), whose finally kills the child's group
 
 
-def git(worktree, *args):
+def git(worktree: str, *args: str) -> str:
     try:
         res = subprocess.run(["git", *args], cwd=worktree, capture_output=True, text=True)
     except OSError as e:
@@ -86,7 +102,7 @@ def git(worktree, *args):
     return res.stdout
 
 
-def matches(path, patterns):
+def matches(path: str, patterns: list[str]) -> bool:
     """fnmatch where `*` also matches `/`, in lower case on both sides.
 
     On a disk that ignores case, .Claude/ is .claude/.
@@ -94,7 +110,7 @@ def matches(path, patterns):
     return any(fnmatch.fnmatchcase(path.lower(), pattern.lower()) for pattern in patterns)
 
 
-def read_scope(spec, worktree, changed):
+def read_scope(spec: Path, worktree: str, changed: Changed) -> Scope:
     """The test runs the spec asks for, as (line, tokens) pairs."""
     lines, inside = None, False
     for raw in spec.read_text().splitlines() if spec.exists() else []:
@@ -130,7 +146,7 @@ def read_scope(spec, worktree, changed):
         try:
             tokens = shlex.split(line)
         except ValueError as e:
-            raise ScopeError(f"cannot split `{line}`: {e}")
+            raise ScopeError(f"cannot split `{line}`: {e}") from e
         files, i = 0, 0
         while i < len(tokens):
             token = tokens[i]
@@ -152,7 +168,8 @@ def read_scope(spec, worktree, changed):
     return scope
 
 
-def run(cmd, worktree, deadline, log, env=None):
+def run(cmd: list[str], worktree: str, deadline: float, log: list[str],
+        env: dict[str, str] | None = None) -> int | None:
     """Run one child in its own process group. Return its exit code, or None on timeout."""
     log.append("$ " + " ".join(shlex.quote(c) for c in cmd) + "\n")
     with tempfile.TemporaryFile() as out:
@@ -178,7 +195,7 @@ def run(cmd, worktree, deadline, log, env=None):
     return code
 
 
-def gate(job_id, check):
+def gate(job_id: str, check: bool) -> NoReturn:
     job_dir = FACTORY / "jobs" / job_id
     if not (job_dir / "job.json").is_file():
         die(f"no job {job_id}")
@@ -198,13 +215,13 @@ def gate(job_id, check):
     commit = git(worktree, "rev-parse", "HEAD").strip()
     # -z: git prints raw names; without it a name with a quote or a non-ASCII letter is quoted.
     parts = git(worktree, "diff", "-z", "--no-renames", "--name-status", f"{base}...HEAD").split("\0")
-    changed = list(zip(parts[::2], parts[1::2]))
+    changed = list(zip(parts[::2], parts[1::2], strict=False))  # parts ends with an empty string
 
     log = []
     problems = []  # why the gate fails
     steps = []  # (name, exit code or None for a timeout) of every child that ran
 
-    def step(name, cmd, env=None):
+    def step(name: str, cmd: list[str], env: dict[str, str] | None = None) -> None:
         if problems:
             return
         code = run(cmd, worktree, deadline, log, env)
@@ -250,7 +267,7 @@ def gate(job_id, check):
 
     codes = dict(steps)
 
-    def outcome(name):
+    def outcome(name: str) -> str:
         if name not in codes:
             return "not run"
         return "timed out" if codes[name] is None else f"exit {codes[name]}"
@@ -278,7 +295,7 @@ def gate(job_id, check):
     sys.exit(1 if problems else 0)
 
 
-def main(argv):
+def main(argv: list[str]) -> None:
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGHUP, stop)
     if len(argv) == 1 and not argv[0].startswith("-"):

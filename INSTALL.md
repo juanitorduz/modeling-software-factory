@@ -26,8 +26,9 @@ Stop and tell the user when one of these fails:
   `gh repo view <base slug> --json defaultBranchRef`.
 - `gh auth status` shows a logged-in user, and
   `gh api repos/<push slug> --jq .permissions.push` prints `true`.
-- `python3 --version` is 3.9 or later. The scripts use only the standard
-  library.
+- `uv --version` runs. `factory/bin/job` and `factory/bin/gate` start through
+  uv, which finds or downloads Python 3.12 or later for them, so the system
+  `python3` does not matter.
 - The harness in use is present: `claude --version` is 2.1.257 or later, or
   `omp --version` runs. Check each harness the user wants to run the factory
   in.

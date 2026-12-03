@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
 """The only writer of factory/jobs/<job-id>/job.json.
 
 Every stage change goes through `advance`, which checks the files that justify
@@ -26,8 +30,20 @@ import os
 import re
 import subprocess
 import sys
-from datetime import datetime, timezone
+from collections.abc import Iterable
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, NoReturn, TextIO
+
+# `uv run --script` puts this script's own environment first. Git hooks and the
+# project's commands must see the caller's environment instead.
+if os.environ.get("VIRTUAL_ENV") and os.path.realpath(os.environ["VIRTUAL_ENV"]) == os.path.realpath(sys.prefix):
+    del os.environ["VIRTUAL_ENV"]
+    _own_bin = os.path.join(sys.prefix, "bin")
+    os.environ["PATH"] = os.pathsep.join(p for p in os.environ["PATH"].split(os.pathsep) if p != _own_bin)
+
+type Job = dict[str, Any]  # the content of job.json
+type Issue = dict[str, Any]  # an issue as `gh issue view --json` returns it
 
 REPO = Path(__file__).resolve().parents[2]
 # Worktree guard: a job worktree can hold its own copy of the factory, with an
@@ -69,34 +85,38 @@ class Refused(Exception):
     pass
 
 
-def die(msg):
+def die(msg: str) -> NoReturn:
     print(f"job: {msg}", file=sys.stderr)
     sys.exit(1)
 
 
-def now():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def run(cmd, cwd=REPO, check=True):
+def run(cmd: list[str], cwd: str | Path = REPO, check: bool = True) -> subprocess.CompletedProcess[str]:
     try:
         res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
     except FileNotFoundError as e:  # the worktree folder is gone, or git or gh is not installed
-        raise Refused(f"`{' '.join(cmd)}` can't run: {e.filename} doesn't exist")
+        raise Refused(f"`{' '.join(cmd)}` can't run: {e.filename} doesn't exist") from e
     if check and res.returncode != 0:
         raise Refused(f"`{' '.join(cmd)}` failed: {(res.stderr or res.stdout).strip()}")
     return res
 
 
-def gh(*args):
+def gh(*args: str) -> str:
     return run(["gh", *args]).stdout
 
 
-def gh_json(*args):
+def gh_json(*args: str) -> dict[str, Any]:
     return json.loads(gh(*args))
 
 
-def repo_slug(remote):
+def gh_list(*args: str) -> list[dict[str, Any]]:
+    return json.loads(gh(*args))
+
+
+def repo_slug(remote: str) -> str:
     """owner/repo of a remote, from its URL."""
     url = run(["git", "remote", "get-url", remote]).stdout.strip()
     m = re.search(r"[:/]([^/:]+/[^/]+?)(?:\.git)?/?$", url)
@@ -106,17 +126,17 @@ def repo_slug(remote):
 
 
 # Every gh call targets the repo that holds the issues.
+NO_BASE_REPO: str | None = None
 try:
     os.environ["GH_REPO"] = repo_slug(BASE_REMOTE)
-    NO_BASE_REPO = None
 except Refused as e:
     NO_BASE_REPO = str(e)  # main() refuses every command but --help
 
 
-_operator = None
+_operator: str | None = None
 
 
-def operator():
+def operator() -> str:
     """The GitHub user running the factory. Its comments carry MARKER."""
     global _operator
     if _operator is None:
@@ -127,14 +147,14 @@ def operator():
 # ---- Job files -------------------------------------------------------------
 
 
-def job_dir(job_id):
+def job_dir(job_id: str) -> Path:
     return JOBS / job_id
 
 
-_locks = {}
+_locks: dict[str, TextIO] = {}
 
 
-def load(job_id):
+def load(job_id: str) -> Job:
     """Read a job, holding its lock until this process exits."""
     path = job_dir(job_id) / "job.json"
     if not path.exists():
@@ -145,31 +165,31 @@ def load(job_id):
     return json.loads(path.read_text())
 
 
-def save(job):
+def save(job: Job) -> None:
     path = job_dir(job["id"]) / "job.json"
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(job, indent=2) + "\n")
     tmp.replace(path)
 
 
-def all_jobs():
+def all_jobs() -> list[Job]:
     if not JOBS.exists():
         return []
     return [load(p.name) for p in sorted(JOBS.iterdir()) if (p / "job.json").exists()]
 
 
-def running(jobs):
+def running(jobs: Iterable[Job]) -> list[Job]:
     """Jobs holding a concurrency slot: every job not finished or waiting."""
     return [j for j in jobs if j["stage"] not in TERMINAL | WAITING]
 
 
-def require_slot(job_id):
+def require_slot(job_id: str | None) -> None:
     busy = [j["id"] for j in running(all_jobs()) if j["id"] != job_id]
     require(len(busy) < CONCURRENCY,
             f"concurrency {CONCURRENCY} reached; running: {', '.join(busy)}")
 
 
-def resolve(arg):
+def resolve(arg: str) -> Job:
     # Always through all_jobs(): two commands then take the job locks in the same order.
     jobs = all_jobs()
     if arg.isdigit():
@@ -183,11 +203,11 @@ def resolve(arg):
     return matches[0]
 
 
-def first_line(path):
+def first_line(path: Path) -> str | None:
     return path.read_text().split("\n", 1)[0].strip() if path.exists() else None
 
 
-def header(path):
+def header(path: Path) -> dict[str, str]:
     """KEY: value lines at the top of an agent's file, up to the first blank line."""
     fields = {}
     for line in path.read_text().splitlines():
@@ -198,33 +218,33 @@ def header(path):
     return fields
 
 
-def section(path, heading):
+def section(path: Path, heading: str) -> str | None:
     """Body of a `## heading` section, or None."""
     m = re.search(rf"^## {re.escape(heading)}\n(.*?)(?=^## |\Z)", path.read_text(), re.M | re.S)
     return m.group(1).strip() if m else None
 
 
-def round_dir(job, n=None):
+def round_dir(job: Job, n: int | None = None) -> Path:
     return job_dir(job["id"]) / f"round-{n or job['round']}"
 
 
-def reviewers(job):
+def reviewers(job: Job) -> list[str]:
     return list(job["agents"]["reviewers"])
 
 
 # ---- Issue → issue.md ------------------------------------------------------
 
 
-def quote(text):
+def quote(text: str) -> str:
     return "\n".join("> " + line for line in (text.strip() or "(empty)").splitlines())
 
 
-def fetch_issue(number):
+def fetch_issue(number: int | str) -> Issue:
     return gh_json("issue", "view", str(number), "--json",
                    "number,title,body,author,labels,state,url,comments,assignees")
 
 
-def write_issue_md(job):
+def write_issue_md(job: Job) -> Issue:
     issue = fetch_issue(job["issue"])
     author = issue["author"]["login"]
     trusted = {author, operator()}
@@ -252,7 +272,7 @@ def write_issue_md(job):
     return issue
 
 
-def replied_since_question(issue):
+def replied_since_question(issue: Issue) -> bool:
     """True when the author or operator commented after the factory's last comment."""
     last_factory = None
     replied = False
@@ -264,11 +284,11 @@ def replied_since_question(issue):
     return replied
 
 
-def comment(kind, number, body):
+def comment(kind: str, number: int, body: str) -> None:
     gh(kind, "comment", str(number), "--body", f"{MARKER}\n{body}")
 
 
-def label(kind, number, add=None, remove=None):
+def label(kind: str, number: int, add: str | None = None, remove: str | None = None) -> None:
     args = [kind, "edit", str(number)]
     if add:
         args += ["--add-label", add]
@@ -280,19 +300,19 @@ def label(kind, number, add=None, remove=None):
 # ---- Cost from Claude Code transcripts -------------------------------------
 
 
-def transcripts_dir():
+def transcripts_dir() -> Path:
     config = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
     return config / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(REPO))
 
 
-def prompt_text(line):
+def prompt_text(line: str) -> str:
     content = json.loads(line)["message"]["content"]
     if isinstance(content, str):
         return content
     return " ".join(b.get("text", "") for b in content if isinstance(b, dict))
 
 
-def cost_usd(job):
+def cost_usd(job: Job) -> float:
     """API-equivalent cost of every subagent whose prompt names this job's folder.
 
     Claude Code writes each subagent's messages, with model and token usage, to
@@ -337,7 +357,7 @@ def cost_usd(job):
 # ---- Sync: fields derived from files ---------------------------------------
 
 
-def sync(job):
+def sync(job: Job) -> Job:
     d = job_dir(job["id"])
     intake = d / "intake.md"
     if intake.exists():
@@ -366,25 +386,25 @@ def sync(job):
 # ---- Transitions -----------------------------------------------------------
 
 
-def require(cond, msg):
+def require(cond: object, msg: str) -> None:
     if not cond:
         raise Refused(msg)
 
 
-def escalate(job, why):
+def escalate(job: Job, why: str) -> None:
     """Write decision.md for a job that stops without finishing its reviews."""
     (job_dir(job["id"]) / "decision.md").write_text(f"ESCALATE\n\n## Why\n{why}\n")
 
 
-def git(job, *args, check=True):
+def git(job: Job, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return run(["git", *args], cwd=job["worktree"], check=check)
 
 
-def pr_state(job):
+def pr_state(job: Job) -> str:
     return gh_json("pr", "view", str(job["pr"]), "--json", "state")["state"]
 
 
-def check_reviews_done(job):
+def check_reviews_done(job: Job) -> None:
     rd = round_dir(job)
     missing = [r for r in reviewers(job) if not (rd / f"review-{r}.md").exists()]
     require(not missing, f"round {job['round']} is missing reviews from: {', '.join(missing)}")
@@ -392,14 +412,14 @@ def check_reviews_done(job):
     require(not bad, f"first line isn't a verdict in review-{bad[0]}.md" if bad else "")
 
 
-def next_round(job):
+def next_round(job: Job) -> None:
     job["round"] += 1
     round_dir(job).mkdir(exist_ok=True)
     job["gate"] = None
     job["reviews"] = {}
 
 
-def role_reviewers(surfaces):
+def role_reviewers(surfaces: list[str]) -> list[str]:
     """Every job gets `code`, plus one reviewer per surface that has a role file."""
     names = ["code"]
     for s in surfaces:
@@ -412,7 +432,7 @@ def role_reviewers(surfaces):
     return names
 
 
-def open_pr(job, changes):
+def open_pr(job: Job, changes: list[str]) -> None:
     """End the review rounds: decision.md, push the branch, open or update the draft PR."""
     d = job_dir(job["id"])
     lines = [f"- {r}: {v}, round {job['round']}" for r, v in job["reviews"].items()]
@@ -421,7 +441,7 @@ def open_pr(job, changes):
     body = (f"{'Part of' if job['intake']['rescoped'] else 'Closes'} #{job['issue']}\n\n"
             f"{(d / 'pr.md').read_text().strip()}\n")
     # Look before creating: a crash after `gh pr create` leaves a PR that job.json doesn't know.
-    prs = gh_json("pr", "list", "--head", job["branch"], "--state", "open", "--json", "number,url")
+    prs = gh_list("pr", "list", "--head", job["branch"], "--state", "open", "--json", "number,url")
     if prs:
         job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
         gh("pr", "edit", str(job["pr"]), "--body", body)
@@ -434,7 +454,7 @@ def open_pr(job, changes):
         job["pr"], job["pr_url"] = int(url.rstrip("/").rsplit("/", 1)[1]), url
 
 
-def advance(job, stage):
+def advance(job: Job, stage: str) -> Job:
     old = job["stage"]
     require(stage in TRANSITIONS.get(old, set()) or (stage in TERMINAL and old not in TERMINAL),
             f"{job['id']}: {old} → {stage} is not a legal transition")
@@ -444,11 +464,14 @@ def advance(job, stage):
             "job.json names a branch that is not a job branch")
     d = job_dir(job["id"])
     decision = header(d / "intake.md").get("DECISION") if (d / "intake.md").exists() else None
-    intake_body = lambda: "\n".join((d / "intake.md").read_text().split("\n\n", 1)[1:]).strip()
+
+    def intake_body() -> str:
+        return "\n".join((d / "intake.md").read_text().split("\n\n", 1)[1:]).strip()
+
     # A comment can't be repeated safely. Each move runs the calls that can be
     # (labels, PR close, push, PR create or edit) first and posts its comment
     # last, so a failed call never leaves a second comment on the next try.
-    note = None
+    note: tuple[str, int, str] | None = None
 
     if stage == "merged":
         require(job["pr"] and pr_state(job) == "MERGED", "the PR isn't merged")
@@ -574,12 +597,12 @@ def advance(job, stage):
 # ---- Commands --------------------------------------------------------------
 
 
-def slugify(title):
+def slugify(title: str) -> str:
     words = re.findall(r"[a-z0-9]+", title.lower())[:4]
     return "-".join(words) or "issue"
 
 
-def cmd_create(number):
+def cmd_create(number: str) -> None:
     existing = [j for j in all_jobs() if j["issue"] == int(number)]
     if existing:
         die(f"issue #{number} already has job {existing[0]['id']} ({existing[0]['stage']})")
@@ -590,7 +613,7 @@ def cmd_create(number):
     issue = fetch_issue(number)
     if issue["state"] != "OPEN":
         die(f"issue #{number} is {issue['state'].lower()}")
-    if LABELS["queue"] not in {l["name"] for l in issue["labels"]}:
+    if LABELS["queue"] not in {lab["name"] for lab in issue["labels"]}:
         die(f"issue #{number} isn't labeled {LABELS['queue']}")
     if operator() not in {a["login"] for a in issue["assignees"]}:
         die(f"issue #{number} isn't assigned to @{operator()}")
@@ -624,7 +647,7 @@ def cmd_create(number):
     print(job_id)
 
 
-def cmd_queue():
+def cmd_queue() -> None:
     """Rows in the order to start them. `resume` and `new` rows fit in the
     concurrency slots; the rest show as `hold` until a running job finishes."""
     jobs = {j["issue"]: j for j in all_jobs()}
@@ -638,7 +661,7 @@ def cmd_queue():
                     save(advance(sync(j), "merged"))
             except Refused as e:
                 failed[j["issue"]] = " ".join(str(e).split())
-    issues = gh_json("issue", "list", "--label", LABELS["queue"], "--assignee", "@me", "--state", "open",
+    issues = gh_list("issue", "list", "--label", LABELS["queue"], "--assignee", "@me", "--state", "open",
                      "--limit", "200", "--json", "number,title")
     open_numbers = {i["number"] for i in issues}
     running_rows, replied_rows, new_rows, other_rows = [], [], [], []
@@ -684,7 +707,7 @@ def cmd_queue():
         print("\t".join(str(c) for c in row))
 
 
-def cmd_feedback(job, text):
+def cmd_feedback(job: Job, text: str) -> None:
     if job["stage"] != "needs-human":
         die(f"{job['id']} is in {job['stage']}, not needs-human")
     if not text.strip():
@@ -703,7 +726,7 @@ def cmd_feedback(job, text):
     print(f"{job['id']}: feedback-{k}.md, round {job['round']}")
 
 
-def cmd_reject(job, text):
+def cmd_reject(job: Job, text: str) -> None:
     if job["stage"] in TERMINAL:
         die(f"{job['id']} is already {job['stage']}")
     if not text.strip():
@@ -713,7 +736,7 @@ def cmd_reject(job, text):
     print(f"{job['id']}: rejected")
 
 
-def cmd_answer(job, text):
+def cmd_answer(job: Job, text: str) -> None:
     if job["stage"] != "needs-info":
         die(f"{job['id']} is in {job['stage']}, not needs-info")
     if not text.strip():
@@ -726,14 +749,14 @@ def cmd_answer(job, text):
     print(f"{job['id']}: intake")
 
 
-def elapsed(job):
+def elapsed(job: Job) -> str:
     start = datetime.fromisoformat(job["started"].replace("Z", "+00:00"))
-    end = datetime.fromisoformat(job["ended"].replace("Z", "+00:00")) if job["ended"] else datetime.now(timezone.utc)
+    end = datetime.fromisoformat(job["ended"].replace("Z", "+00:00")) if job["ended"] else datetime.now(UTC)
     minutes = int((end - start).total_seconds() // 60)
     return f"{minutes // 60}h{minutes % 60:02d}m" if minutes >= 60 else f"{minutes}m"
 
 
-def cmd_summary(args):
+def cmd_summary(args: list[str]) -> None:
     jobs = [resolve(a) for a in args] if args else all_jobs()
     rows = [("job", "issue", "stage", "round", "pr", "cost", "time")]
     for j in jobs:
@@ -742,11 +765,11 @@ def cmd_summary(args):
                      f"#{j['pr']}" if j["pr"] else "-", f"${j['cost_usd']:.2f}", elapsed(j)))
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     for r in rows:
-        print("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
+        print("  ".join(c.ljust(w) for c, w in zip(r, widths, strict=True)).rstrip())
     print(f"total ${sum(j['cost_usd'] for j in jobs):.2f} (API-equivalent, factory agents only)")
 
 
-def main(argv):
+def main(argv: list[str]) -> None:
     if not argv or argv[0] in {"-h", "--help"}:
         print(__doc__.strip())
         return

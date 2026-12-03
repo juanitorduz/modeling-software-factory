@@ -3,10 +3,27 @@ name = "modeling-software-factory"
 version = "0.1.0"
 description = "A template for an issue-driven software factory for modeling projects"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.12"
 license = { file = "LICENSE" }
 # The scripts and their tests use only the standard library.
 dependencies = []
 
 [tool.uv]
 package = false
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+# The two scripts have no .py suffix.
+extend-include = ["factory/bin/job", "factory/bin/gate"]
+
+[tool.ruff.lint]
+# ANN makes a missing type hint a lint error.
+select = ["E", "F", "W", "I", "UP", "B", "ANN"]
+ignore = ["E501"]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.6",
+    "ty>=1.1.0",
+]

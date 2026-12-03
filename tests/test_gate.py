@@ -13,6 +13,8 @@ import unicodedata
 import unittest
 from pathlib import Path
 
+type ConfigValue = str | int | list[str] | None
+
 GATE = Path(__file__).resolve().parents[1] / "factory" / "bin" / "gate"
 
 RECORDER = """\
@@ -45,12 +47,12 @@ BASE_FILES = {
 }
 
 
-def scope(*lines):
+def scope(*lines: str) -> str:
     return "# Title\n\n## Test scope\n```\n" + "\n".join(lines) + "\n```\n"
 
 
 class GateTest(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, str(self.tmp), True)
         self.main = self.tmp / "repo"
@@ -88,33 +90,32 @@ class GateTest(unittest.TestCase):
 
     # helpers
 
-    def git(self, cwd, *args):
+    def git(self, cwd: Path, *args: str) -> str:
         return subprocess.run(["git", *args], cwd=str(cwd), env=self.env, check=True,
                               capture_output=True, text=True).stdout
 
-    def write(self, root, files):
+    def write(self, root: Path, files: dict[str, str]) -> None:
         for name, content in files.items():
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
 
-    def commit(self, files):
+    def commit(self, files: dict[str, str]) -> None:
         self.write(self.wt, files)
         self.git(self.wt, "add", "-A")
         self.git(self.wt, "commit", "-q", "-m", "change")
 
-    def reset(self):
+    def reset(self) -> None:
         self.git(self.wt, "reset", "-q", "--hard", "origin/main")
         self.git(self.wt, "clean", "-fdq")
         if self.record.exists():
             self.record.unlink()
 
-    def config(self, **over):
-        cfg = {
+    def config(self, **over: ConfigValue) -> None:
+        cfg: dict[str, ConfigValue] = {
             "base_remote": "origin",
             "base_branch": "main",
-            "test_command": "%s %s" % (shlex.quote(sys.executable),
-                                       shlex.quote(str(self.tmp / "recorder.py"))),
+            "test_command": f"{shlex.quote(sys.executable)} {shlex.quote(str(self.tmp / 'recorder.py'))}",
             "scope_flags": ["-k", "-m"],
             "code_patterns": ["*.py"],
             "python": shlex.quote(sys.executable),
@@ -126,35 +127,35 @@ class GateTest(unittest.TestCase):
         cfg.update(over)
         (self.main / "factory" / "config.json").write_text(json.dumps(cfg))
 
-    def spec(self, text):
+    def spec(self, text: str) -> None:
         (self.job_dir / "spec.md").write_text(text)
 
-    def checks(self, body):
+    def checks(self, body: str) -> None:
         (self.main / "factory" / "checks.sh").write_text("#!/usr/bin/env bash\n" + body)
 
-    def gate_cmd(self, *args):
+    def gate_cmd(self, *args: str) -> list[str]:
         return [sys.executable, str(self.main / "factory" / "bin" / "gate"), "j1", *args]
 
-    def run_gate(self, *args, **env):
+    def run_gate(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(self.gate_cmd(*args), env={**self.env, **env}, cwd=str(self.tmp),
                               capture_output=True, text=True, timeout=30)
 
-    def command_calls(self):
+    def command_calls(self) -> list[list[str]]:
         """The arguments of every run of the test command."""
         if not self.record.exists():
             return []
         return [json.loads(line) for line in self.record.read_text().splitlines()]
 
-    def assert_verdict(self, res, verdict):
+    def assert_verdict(self, res: subprocess.CompletedProcess[str], verdict: str) -> None:
         self.assertNotIn("Traceback", res.stdout + res.stderr)
         self.assertIn("GATE: " + verdict, res.stdout, res.stderr)
         self.assertEqual(res.returncode, 0 if verdict == "PASS" else 1)
 
-    def snapshot(self):
+    def snapshot(self) -> dict[str, bytes | None]:
         return {str(p.relative_to(self.job_dir)): p.read_bytes() if p.is_file() else None
                 for p in sorted(self.job_dir.rglob("*"))}
 
-    def assert_gone(self, pid):
+    def assert_gone(self, pid: int) -> None:
         end = time.monotonic() + 3
         while time.monotonic() < end:
             try:
@@ -167,7 +168,7 @@ class GateTest(unittest.TestCase):
 
     # tests
 
-    def test_scope_rejects(self):
+    def test_scope_rejects(self) -> None:
         self.commit({"pkg/a.py": "A = 2\n"})
         cases = {
             "missing section": "# Title\n\nNo scope here.\n",
@@ -194,7 +195,7 @@ class GateTest(unittest.TestCase):
         self.assertIn("none:", res.stdout)
         self.assertEqual(self.command_calls(), [])
 
-    def test_scope_runs_exactly_the_lines(self):
+    def test_scope_runs_exactly_the_lines(self) -> None:
         self.commit({"pkg/a.py": "A = 2\n"})
         self.spec(SCOPE_EXAMPLE)
         res = self.run_gate()
@@ -205,7 +206,7 @@ class GateTest(unittest.TestCase):
         ])
         checks_md = (self.job_dir / "round-1" / "checks.md").read_text()
         head = self.git(self.wt, "rev-parse", "HEAD").strip()
-        self.assertTrue(checks_md.startswith("GATE: PASS\nCOMMIT: %s\n" % head))
+        self.assertTrue(checks_md.startswith(f"GATE: PASS\nCOMMIT: {head}\n"))
         self.assertIn("- `tests/mmm/test_budget_optimizer.py`: exit 0", checks_md)
         self.assertIn('- `test/test_distributions.py -k "Gompertz or Weibull"`: exit 0', checks_md)
         self.assertIn("base=origin/main", (self.job_dir / "round-1" / "checks.log").read_text())
@@ -231,7 +232,7 @@ class GateTest(unittest.TestCase):
         self.assert_verdict(res, "PASS")
         self.assertEqual(self.command_calls(), [["tests/test_a.R"]])
 
-    def test_pytest_exit_5_fails(self):
+    def test_pytest_exit_5_fails(self) -> None:
         self.commit({"pkg/a.py": "A = 2\n"})
         res = self.run_gate(RECORD_EXIT="5")
         self.assert_verdict(res, "FAIL")
@@ -240,25 +241,25 @@ class GateTest(unittest.TestCase):
         self.assertTrue(checks_md.startswith("GATE: FAIL\n"))
         self.assertIn("- `tests/test_a.py`: exit 5", checks_md)
 
-    def test_protected_path_fails(self):
-        def add():
+    def test_protected_path_fails(self) -> None:
+        def add() -> None:
             self.commit({".github/workflows/x.yml": "on: push\n"})
 
-        def rename():
+        def rename() -> None:
             (self.wt / ".github" / "workflows").mkdir(parents=True)
             self.git(self.wt, "mv", "docs/ci.yml", ".github/workflows/x.yml")
             self.git(self.wt, "commit", "-q", "-m", "rename")
 
-        def edit():
+        def edit() -> None:
             self.commit({".pre-commit-config.yaml": "repos: [evil]\n"})
 
-        def non_ascii():
+        def non_ascii() -> None:
             self.commit({".github/workflows/\u00e9.yml": "on: push\n"})
 
-        def double_quote():
+        def double_quote() -> None:
             self.commit({'.github/workflows/a"b.yml': "on: push\n"})
 
-        def other_case():
+        def other_case() -> None:
             self.commit({".Claude/agents/evil.md": "evil\n"})
 
         cases = [(add, ".github/workflows/x.yml"), (rename, ".github/workflows/x.yml"),
@@ -276,7 +277,7 @@ class GateTest(unittest.TestCase):
                 self.assertIn(path, unicodedata.normalize("NFC", res.stdout))
                 self.assertEqual(self.command_calls(), [])
 
-    def test_dirty_tree_fails_and_names_file(self):
+    def test_dirty_tree_fails_and_names_file(self) -> None:
         self.commit({"pkg/a.py": "A = 2\n"})
         self.checks("echo rewritten >> README.md\n")
         res = self.run_gate()
@@ -285,7 +286,7 @@ class GateTest(unittest.TestCase):
         # The rewritten file stays in place for the builder to commit.
         self.assertIn("README.md", self.git(self.wt, "status", "--porcelain"))
 
-    def test_import_from_elsewhere_fails(self):
+    def test_import_from_elsewhere_fails(self) -> None:
         self.commit({"pkg/a.py": "A = 2\n"})
         # json imports from the standard library, outside the worktree.
         self.config(package="json")
@@ -302,7 +303,7 @@ class GateTest(unittest.TestCase):
         self.assertNotIn("GATE:", res.stdout)
         self.assertIn("__PACKAGE__", res.stderr)
 
-    def test_signals_kill_the_group(self):
+    def test_signals_kill_the_group(self) -> None:
         self.commit({"pkg/a.py": "A = 2\n"})
         pidfile = self.tmp / "sleep.pid"
         self.checks('sleep 60 &\necho $! > "$PIDFILE"\nwait\n')
@@ -337,7 +338,7 @@ class GateTest(unittest.TestCase):
                         proc.wait()
                 self.assert_gone(int(pidfile.read_text()))
 
-    def test_check_mode_writes_nothing(self):
+    def test_check_mode_writes_nothing(self) -> None:
         self.commit({"pkg/a.py": "A = 2\n"})
         before = self.snapshot()
         res = self.run_gate("--check")
@@ -360,7 +361,7 @@ class GateTest(unittest.TestCase):
         self.assertNotIn("line 50", lines)
         self.assertEqual(self.snapshot(), before)
 
-    def test_gate_refuses_linked_worktree_copy(self):
+    def test_gate_refuses_linked_worktree_copy(self) -> None:
         # The main checkout holds factory/ but not factory/bin/job, as on a branch
         # from before a committed install. The job store is still there.
         copy = self.wt / "factory" / "bin" / "gate"
@@ -375,7 +376,7 @@ class GateTest(unittest.TestCase):
         self.assertNotIn("GATE:", res.stdout)
         self.assertIn(str(self.main / "factory" / "bin" / "gate"), res.stdout + res.stderr)
 
-    def test_runs_the_main_checkout_checks(self):
+    def test_runs_the_main_checkout_checks(self) -> None:
         self.config(protected_paths=[])
         self.commit({"pkg/a.py": "A = 2\n",
                      "factory/checks.sh": "echo from the worktree copy\nexit 1\n"})
@@ -385,7 +386,7 @@ class GateTest(unittest.TestCase):
         self.assertIn("checks ran, base=origin/main", log)
         self.assertNotIn("from the worktree copy", log)
 
-    def test_null_package_skips_the_import_check(self):
+    def test_null_package_skips_the_import_check(self) -> None:
         self.commit({"pkg/a.py": "A = 2\n"})
         # `false` as the interpreter: the gate passes only when it never starts it.
         self.config(python="false")
@@ -398,7 +399,7 @@ class GateTest(unittest.TestCase):
         self.assert_verdict(self.run_gate(), "PASS")
         self.assertEqual(self.command_calls(), [["tests/test_a.py"]])
 
-    def test_code_patterns_decide_none(self):
+    def test_code_patterns_decide_none(self) -> None:
         self.config(code_patterns=["*.R"])
         self.spec(scope("none: no code changed"))
         self.commit({"pkg/a.R": "a <- 1\n"})
@@ -413,7 +414,7 @@ class GateTest(unittest.TestCase):
         self.assert_verdict(res, "PASS")
         self.assertEqual(self.command_calls(), [])
 
-    def test_scope_flags_come_from_config(self):
+    def test_scope_flags_come_from_config(self) -> None:
         self.commit({"pkg/a.py": "A = 2\n"})
         cases = [  # scope_flags, scope line, the tokens the test command gets or None for a FAIL
             (["-k"], "tests/test_a.py -m slow", None),
@@ -433,8 +434,8 @@ class GateTest(unittest.TestCase):
                 self.assert_verdict(res, "PASS" if tokens else "FAIL")
                 self.assertEqual(self.command_calls(), [tokens] if tokens else [])
 
-    def test_bad_job_exits_2_without_traceback(self):
-        def assert_refused(res):
+    def test_bad_job_exits_2_without_traceback(self) -> None:
+        def assert_refused(res: subprocess.CompletedProcess[str]) -> None:
             self.assertEqual(res.returncode, 2)
             self.assertNotIn("Traceback", res.stderr)
             self.assertEqual(len(res.stderr.strip().splitlines()), 1, res.stderr)
@@ -454,6 +455,25 @@ class GateTest(unittest.TestCase):
             res = self.run_gate()
             assert_refused(res)
             self.assertIn(gone, res.stderr)
+
+    def test_shebang_runs_with_the_callers_environment(self) -> None:
+        self.commit({"pkg/a.py": "A = 2\n"})
+        self.checks('echo "VIRTUAL_ENV=${VIRTUAL_ENV:-unset}"\necho "PATH0=${PATH%%:*}"\n')
+        first = self.tmp / "bin"
+        first.mkdir()
+        cache = self.tmp / "uv-cache"  # uv builds the script's environment in its cache
+        env = {k: v for k, v in self.env.items() if k != "VIRTUAL_ENV"}
+        env.update(PATH=str(first) + os.pathsep + env["PATH"], UV_CACHE_DIR=str(cache),
+                   UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never")
+        # Started through the shebang, so uv picks the interpreter.
+        res = subprocess.run([str(self.main / "factory" / "bin" / "gate"), "j1"], env=env,
+                             cwd=str(self.tmp), capture_output=True, text=True, timeout=60)
+        self.assert_verdict(res, "PASS")
+        log = (self.job_dir / "round-1" / "checks.log").read_text()
+        self.assertIn("VIRTUAL_ENV=unset", log)
+        path0 = next(line for line in log.splitlines() if line.startswith("PATH0=")).removeprefix("PATH0=")
+        self.assertEqual(path0, str(first))
+        self.assertFalse(path0.startswith(str(cache) + os.sep), path0)
 
 
 if __name__ == "__main__":
