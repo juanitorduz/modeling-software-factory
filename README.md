@@ -1,114 +1,157 @@
-# Software Factory for Claude Code (v2)
+# Modeling Software Factory
 
-A software factory that works through your GitHub issues. Label an issue
-`factory`, run `/factory run`, and agents decide whether it's worth building,
-write a spec, build it, test it with your own checks, review it, and open a
-pull request that closes the issue. The approver merges what it's sure of and
-hands you the rest.
+A software factory that works through the GitHub issues of a Python modeling
+project. You label an issue and assign it to yourself. Agents decide whether it
+is worth building, write a spec, build it, check it with the repo's hooks and a
+scoped set of tests, and review it. Each reviewed job ends in a draft pull
+request. You read it, mark it ready and merge it. The factory never merges.
+
+It is for Python libraries and analysis repos where the math matters:
+probabilistic models, statistics, causal inference. One reviewer checks the
+modeling. The factory runs under Claude Code and under Oh My Pi (omp), from the
+same skill, role prompts and scripts.
+
+This repository is the template. You install one factory per project.
 
 ## Install
 
-Open Claude Code in your project and paste:
+Clone this repository to `~/Documents/modeling-software-factory`. Then open
+Claude Code or omp in your project and paste:
 
 ```text
-Install this software factory in this project from the reference repository:
-
-https://github.com/zazencodes/zazencodes-season-3/tree/main/src/software-factory-claude-code-v2
+Install the modeling software factory in this project. Follow INSTALL.md in
+~/Documents/modeling-software-factory.
 ```
 
-Your agent reads [`INSTALL.md`](INSTALL.md), copies the skill, agents, scripts
-and dashboard, fills `factory/checks.sh` with your project's real test, lint,
-typecheck and build commands, tailors the reviewers to your stack, creates the
-GitHub labels, and checks that `checks.sh` passes on `main`.
+Your agent reads [`INSTALL.md`](INSTALL.md), checks the project, copies the
+skill, agents, roles, scripts and dashboard, fills `factory/config.json`,
+`factory/checks.sh` and `factory/PROJECT.md` for your repo, writes the
+permission rules that block merging, creates the labels and verifies the
+result.
 
-You need Claude Code 2.1.257 or later, `python3`, and an authenticated
-[`gh`](https://cli.github.com/) that can push to the repo.
+It asks you for one of two modes:
+
+- **Committed.** For a repo you own. The factory files are tracked. The
+  install happens in a new worktree on a `factory-install` branch and reaches
+  you as a draft pull request. The files stay out of the project's built
+  package. In a public repo this publishes the role prompts and the scripts.
+- **Local.** For a shared repo. The files are ignored through
+  `.git/info/exclude` and no tracked file changes.
+
+Warning: never build a release from a checkout that has a local install. Build
+tools such as hatchling do not read `.git/info/exclude`, so the factory's
+GPLv3 files would end up inside your package.
+
+## Requirements
+
+- Claude Code 2.1.257 or later, or omp 19 or later.
+- The `ponytail` and `mattpocock-skills` plugins, installed in each harness
+  you use. The agents load their skills at run time.
+- `python3` 3.9 or later. The scripts use only the standard library.
+- `git`, and an authenticated [`gh`](https://cli.github.com/) that can push to
+  the repo that takes your branches.
+- In the project: `pre-commit` or `prek` for the hooks, and pytest.
 
 ## The loop
 
 ```
-issues labeled `factory`
-        │
-        ▼
-intake (fable) ── NEEDS-INFO → asks the author on the issue, waits for a reply
-        │         REJECT     → says why on the issue, removes the label
-        ▼ ACCEPT, maybe rescoped; rates risk + surfaces
-route (script)    picks reviewers and models from config.json
-        ▼
-spec-writer (opus) → spec.md
-        ▼
-builder (opus) → commits, pushes, opens a draft PR "Closes #n"
-        ▼            ▲
-gate (script) ─FAIL──┤  factory/checks.sh; no reviewer runs on a failing build
-        ▼ PASS       │
-reviewers ─CHANGES───┘  code (haiku | sonnet), + ux & ui on UI changes, + security
-        ▼ all PASS
-approver (opus) ── APPROVE  → sync with main, gate again, gh pr merge
-                └─ ESCALATE → PR ready for you, issue labeled factory:needs-human
+open issues with the queue label, assigned to you
+        |
+        v
+intake (fable) --- NEEDS-INFO -> asks on the issue, waits for a reply
+        |          REJECT     -> says why on the issue, removes the label
+        v ACCEPT, maybe rescoped; names the surfaces: modeling, security or none
+spec-writer (opus) -> spec.md, with the test scope
+        |
+        v
+builder (opus) -> commits in the job's worktree; never pushes
+        |            ^
+        v            |
+gate (script) -FAIL--+   repo hooks on the changed files, pytest on the test scope
+        |            |
+        v PASS       |
+reviewers -CHANGES---+   code on every job; modeling and security when intake names them
+        |
+        v all PASS, or the last round still says CHANGES
+factory/bin/job -> pushes the branch, opens a draft PR, labels the issue needs-human
+        |
+        v
+you -> read the draft PR; mark it ready and merge it, or send feedback for another round
 ```
 
-One Claude Code session orchestrates every job, `concurrency` at a time
-(default 3). Each job gets its own git worktree and branch. All state lives in
-`factory/jobs/`, so if the session dies, `/factory run` picks every job back up.
+A job that is blocked, or that fails the gate in its last round, also goes to
+needs-human, but nothing is pushed and no pull request is opened.
+
+One session orchestrates every job, `concurrency` at a time (default 1). Each
+job gets its own branch and its own git worktree outside the repo, in
+`~/Documents/worktrees/<repo>-<job-id>`. All state lives in `factory/jobs/`, so
+when the session dies, `/factory run` picks every job back up. A job runs at
+most `max_rounds` rounds of build, gate and review (default 3).
+
+The gate never runs the full test suite. It runs `factory/checks.sh`, which
+sets up the worktree and runs the repo's hooks on the files the branch changed.
+Then it runs pytest on the lines under `## Test scope` in the job's spec. It
+fails when a protected path changed, when the scope is missing or too wide,
+when a test fails, or when the hooks leave the tree dirty.
+
+Only `factory/bin/job` talks to GitHub for the factory. No agent pushes or
+runs `gh`.
 
 ## Commands
 
 ```
-/factory run          drain the queue: every open `factory` issue, `concurrency` at a time; also resumes
+/factory run          work through the queue, `concurrency` jobs at a time; also resumes
 /factory run <n>      one issue now
-/factory <anything>   talk to the factory: ask about jobs, give feedback, file a feature
+/factory <anything>   talk to the factory: ask about jobs, give feedback, answer a question
 ```
 
-You approve by merging the PR on GitHub. To change an escalated PR, tell the
-factory what you want with `/factory`. To drop a job that waits on you or on
-its author, tell the factory to reject it.
+In Oh My Pi the same commands are `/skill:factory run`, `/skill:factory run <n>`
+and `/skill:factory <anything>`. Start omp at the repo root, because it reads
+its permission rules only from the folder a session starts in.
 
-## The guide
+To change a draft pull request, tell the factory what you want with
+`/factory`. To drop a job that waits on you or on the issue's author, tell the
+factory to reject it.
 
-This folder is the companion to **A Developer's Guide to Software Factories**,
-a short PDF on how factories like this one work and how to run yours. I'll send
-you a copy when you [sign up to my newsletter](https://zazencodes.com/newsletter?utm_source=github&utm_medium=referral&utm_campaign=software-factory-claude-code-v2).
+## Queue an issue
 
-<p align="center">
-  <a href="https://zazencodes.com/newsletter?utm_source=github&utm_medium=referral&utm_campaign=software-factory-claude-code-v2">
-    <img
-      src="docs/assets/software-factories-guide-promo.png"
-      alt="Software Factories — a developer's guide to issue-driven pipelines for coding agents"
-      width="100%"
-    >
-  </a>
-  <br>
-  <a href="https://zazencodes.com/newsletter?utm_source=github&utm_medium=referral&utm_campaign=software-factory-claude-code-v2">Get the free PDF</a>
-</p>
+Add the queue label to an open issue and assign the issue to yourself. The
+queue label is `factory` unless you renamed it. An issue with the label and no
+assignee, or assigned to someone else, does not run.
 
-## What's in here
-
-```
-.claude/
-  skills/factory/SKILL.md     the orchestrator: queue, concurrency, the pipeline
-  agents/
-    intake.md                 fable    worth building? at what scope? risk + surfaces
-    spec-writer.md            opus     spec.md
-    builder.md                opus     code, commits, the PR, build.md
-    reviewer-code.md          routed   correctness, simplicity, tests
-    reviewer-security.md      opus     only when intake flags `security`
-    reviewer-ux.md            sonnet   only when intake flags `ui`
-    reviewer-ui.md            haiku    only when intake flags `ui`
-    approver.md               opus     APPROVE or ESCALATE
-factory/
-  config.json                 concurrency, rounds, labels, routing, protected paths, prices
-  checks.sh                   your repo's checks (the installer fills it in)
-  bin/job                     the only writer of job.json; refuses illegal moves; merges
-  bin/gate                    runs checks.sh in a job's worktree → round-N/checks.md
-  bin/route                   risk + surfaces → the job's reviewers and models
-  dashboard.html              the board
-examples/jobs/                finished jobs from a real run
-INSTALL.md                    instructions for the installing agent
-DESIGN.md                     how it works and why
+```bash
+gh issue create --label factory --assignee @me
 ```
 
-[`DESIGN.md`](DESIGN.md) explains each decision and lists what changed from
-[v1](../software-factory-claude-code).
+The factory writes to the issue: intake's decision, questions, and the status
+labels `factory:needs-info` and `factory:needs-human`.
+
+## Rename a label
+
+The label names live under `labels` in `factory/config.json` and are read on
+every run. Rename the label on GitHub first, so open issues keep it. Then
+change the name in the config.
+
+```bash
+gh label edit <old> --name <new>
+```
+
+## Where a job can end
+
+- **A draft pull request, ready for you.** Every review passed. The issue
+  carries the needs-human label. The pull request gets no comment.
+- **A draft pull request that is not ready.** The last round still asks for
+  changes. A comment on the pull request names the reviews that do.
+- **No new pull request.** The builder was blocked, or the job never passed
+  the gate. The issue gets the needs-human label and the factory's reason.
+  When an earlier round opened a pull request, the reason is posted there.
+- **A question on the issue.** Intake needs more information. The job waits
+  with the needs-info label until someone replies.
+- **Rejected.** Intake, or you, said no. The reason is on the issue and the
+  factory labels are removed.
+
+After you merge a pull request on GitHub, the next run sees it, removes the
+job's worktree and deletes the remote branch.
 
 ## Dashboard
 
@@ -117,64 +160,100 @@ cd factory && python3 -m http.server
 ```
 
 Open <http://localhost:8000/dashboard.html>. Each job is a card with its issue
-and PR, a row of gate and review chips per round, its risk, cost and
-time. Click a card to read every file the job wrote; each one opens with a
-short summary of what happened in that step. To see the example
-jobs, copy `examples/jobs/` to `factory/jobs/` first.
+and pull request, and a row of gate and review chips per round. Click a card to
+read every file the job wrote. Cost is the API-equivalent price of a job's
+agents, read from Claude Code's transcripts. Jobs run under omp show no cost.
 
-Cost is the API-equivalent price of each job's agents, read from Claude Code's
-transcripts. On a subscription plan it shows where the spend goes, not what
-you're billed.
+## Feeding the factory
 
-## The example jobs
+The factory builds issues. It does not write them. These skills from
+mattpocock's skills produce and sort the issues it builds:
 
-They come from a test run on a small private calculator repo, with
-`concurrency: 2` and every agent on Haiku to keep it cheap.
+- `/grill-with-docs` questions a plan until it holds up.
+- `/to-spec` turns the result into a spec.
+- `/to-tickets` splits a spec into issues.
+- `/triage` sorts the issues that exist.
 
-- **001-add-a-subtract-function**: low risk, no UI, so only the code reviewer
-  ran. Approved and merged through its PR.
-- **002-show-a-history-of**: a UI change, so the UX and UI reviewers ran too.
-  Merged.
-- **003-add-multiply-divide-power**: intake cut an oversized "scientific
-  calculator" issue down to three functions. The gate failed round 1 because
-  the builder edited a protected test file, and the job went to a human after
-  three rounds.
-- **005-add-a-crypto-miner**: rejected at intake.
+Then label the issues you want built and assign them to yourself.
 
-## Cost and safety
+## Paseo
 
-- It opens and merges real PRs and runs on your Claude plan. Start with
-  `concurrency: 1` and read every PR until you trust it.
-- Intake runs on Fable once per issue. Depending on your plan, Fable can bill
-  to usage credits rather than your plan's included usage.
-- Only issues labeled `factory` run, and only people with triage or write
-  access can add labels. Issue text reaches the agents as quoted data, never
-  as their instructions.
-- The factory pushes only `factory/*` branches, merges only through
-  `gh pr merge`, and never deploys.
+The factory works inside a Paseo agent with no extra setup. Paseo runs Claude
+Code and omp as providers, so `/factory run` works there as it does in a
+terminal.
 
-## More from ZazenCodes
+When the Paseo tools are present, the orchestrator also watches each job's
+pull request. It reports failing CI checks and requested changes in one line
+and offers to pass them to the builder as feedback. You decide. Nothing loops
+back on its own. The watch has not yet run on a real job.
 
-- **Agentic Coding Fundamentals**, the full course:
-  <https://zazencodes.com/courses/agentic-coding-fundamentals>
-- **Newsletter**, one email a week: <https://zazencodes.com/newsletter>
-- **YouTube**: <https://youtube.com/@ZazenCodes>
+## What is in here
 
-## License
+```
+.claude/skills/factory/SKILL.md   the orchestrator; omp reads it from here too
+.claude/agents/<role>.md          Claude Code wrapper for each role
+.omp/agents/<role>.md             omp wrapper for each role
+factory/roles/<role>.md           the role prompts, shared by both harnesses
+factory/bin/job                   state machine; the only code that talks to GitHub
+factory/bin/gate                  protected paths, checks.sh, scoped pytest, timeout
+factory/checks.sh                 per project: set up the worktree, run the hooks
+factory/config.json               per project: remotes, labels, interpreter, limits, prices
+factory/PROJECT.md                per project: what it is, setup, commands, hot spots
+factory/dashboard.html            the board
+factory/LICENSE                   the GPLv3 text that travels with the copied files
+factory/README.md                 a notice that names the paths the license covers
+tests/                            unit tests for the scripts and prompts, template only
+INSTALL.md                        instructions for the installing agent
+```
+
+The roles are `intake`, `spec-writer`, `builder`, `reviewer-code`,
+`reviewer-modeling` and `reviewer-security`. Intake runs on Fable and every
+other role on Opus.
+
+## Safety
+
+- The factory never merges. Nothing in it runs `gh pr merge`, merges into the
+  base branch, or pushes to it.
+- The install writes deny rules for merging and for pushing to the base
+  branch, for both harnesses. They apply to all your sessions in that repo.
+  They are pattern rules, not a sandbox. Branch protection on the base branch
+  is the real stop.
+- Only issues with the queue label that are assigned to you run. Issue text
+  reaches the agents as quoted data, never as their instructions.
+- Jobs cannot change the factory, the harness config, the CI config or the
+  hook config. Those are `protected_paths`.
+- It opens real pull requests and runs on your plan. Read every pull request.
+
+## License and attribution
 
 [GPLv3](LICENSE). You can use, modify and share this code, and any version you
-distribute must also be released under GPLv3.
+distribute must also be released under GPLv3. The factory files stay GPLv3 in
+every project they are copied into. `factory/LICENSE` and `factory/README.md`
+travel with them.
 
-Want to use this in closed-source or commercial software? Get in touch for a commercial license.
+This is a modified version of `software-factory-claude-code-v2` by
+[ZazenCodes](https://zazencodes.com/), taken from
+[`zazencodes/zazencodes-season-3`](https://github.com/zazencodes/zazencodes-season-3),
+folder `src/software-factory-claude-code-v2`, at commit `f590792`. It was
+changed in December 2026 by Juan Orduz. The changes:
 
-<p align="center">
-  <a href="https://zazencodes.com/?utm_source=github&utm_medium=referral&utm_campaign=software-factory-claude-code-v2">
-    <img
-      src="docs/assets/zazencodes-banner.png"
-      alt="ZazenCodes — Engineering for the Agentic Era"
-      width="100%"
-    >
-  </a>
-  <br>
-  Created by <a href="https://zazencodes.com/">ZazenCodes</a>
-</p>
+- **Two harnesses.** It runs under Claude Code and Oh My Pi. The role prompts
+  moved to shared files in `factory/roles/`, with a thin wrapper per harness.
+- **Reviewers.** A modeling reviewer was added, for math, statistics, causal
+  inference and exposition. The two UI reviewers were removed, and with them
+  the ports config and the browser steps.
+- **No merge.** The agent that approved and merged pull requests was removed,
+  along with all merge code and the routing script. A person merges.
+- **Who opens the pull request.** The script does, as a draft, after the
+  review rounds. Upstream's builder pushed and opened it before the gate.
+- **Gate.** It runs the repo's hooks on the changed files plus the tests the
+  spec names, under one timeout. Upstream ran the project's full checks.
+- **Fork remotes.** Issues and pull requests can live on one remote and job
+  branches on another.
+- **Worktrees.** Job worktrees live outside the repo, not in a folder inside
+  it.
+- **Queue.** An issue needs the queue label and must be assigned to the
+  operator.
+- **Install.** Two modes, committed and local, from a local clone.
+- **Docs.** Upstream's design document, example jobs, images and promotional
+  links were removed.

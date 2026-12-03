@@ -1,29 +1,79 @@
-# Install the software factory
+# Install the modeling software factory
 
 You are a coding agent installing this factory into the user's project. Copy
-what's generic, adapt what's repo-specific, verify it, and report. Work in the
-project's root. Don't clone this repository.
+what is generic, fill in what is specific to the repo, verify it, and report.
+Start in the project's main checkout.
 
-The source is the folder the user pointed you at. On GitHub, read files from
-`https://raw.githubusercontent.com/zazencodes/zazencodes-season-3/main/src/software-factory-claude-code-v2/<path>`.
+The source is a local clone of this repository. The default place is
+`~/Documents/modeling-software-factory`. When it is missing, clone it first:
+
+```bash
+gh repo clone juanitorduz/modeling-software-factory ~/Documents/modeling-software-factory
+```
+
+The repository is private, so read the files from the clone, not from a URL.
+Below, `$SRC` is the clone.
 
 ## 0. Check the project
 
-Stop and tell the user if any of these fail:
+Stop and tell the user when one of these fails:
 
-- It's a git repo with an `origin` on GitHub, and `gh auth status` shows a user
-  who can push to it and manage its labels.
-- Its default branch (`gh repo view --json defaultBranchRef`) exists on
-  `origin`.
-- `claude --version` is 2.1.257 or later (the intake agent runs on Fable).
-- `python3 --version` is 3.10 or later. The scripts use only the standard
+- The project is a git repo with GitHub remotes. Decide which remote holds the
+  issues and receives pull requests (`base_remote`) and which one takes pushes
+  (`push_remote`). In a fork layout these differ, for example `upstream` and
+  `origin`. Otherwise both are `origin`. Read the `owner/repo` slug of each
+  from `git remote get-url <remote>`. Take the base branch from
+  `gh repo view <base slug> --json defaultBranchRef`.
+- `gh auth status` shows a logged-in user, and
+  `gh api repos/<push slug> --jq .permissions.push` prints `true`.
+- `python3 --version` is 3.9 or later. The scripts use only the standard
   library.
-- None of the files in step 1 already exist. If one does, show the user the
-  clash and ask before overwriting.
+- The harness in use is present: `claude --version` is 2.1.257 or later, or
+  `omp --version` runs. Check each harness the user wants to run the factory
+  in.
+- Both plugins are installed in that harness: `claude plugin list`, or
+  `omp skill list --json`, shows skills from `ponytail` and from
+  `mattpocock-skills`. The agents load these skills at run time. Nothing from
+  them is copied.
+- None of the files in step 1 or step 2 exists. When one does, show the user
+  the clash and stop. When the factory is already installed, see "Update".
+
+Then check the base branch:
+
+```bash
+gh api repos/<base slug>/branches/<base_branch> --jq .protected
+```
+
+When it prints `false`, warn the user: the rules in step 3 are pattern rules,
+and branch protection is the real stop against a push to the base branch. On a
+repo the user owns, ask whether to turn protection on.
+
+Then ask the user for the mode:
+
+- **Committed**, for a repo the user owns and wants the factory versioned in.
+  The factory files are tracked and arrive through a draft pull request.
+- **Local**, for a shared repo. The files are ignored through
+  `.git/info/exclude` and no tracked file changes.
+
+Where you work depends on the mode:
+
+- Committed mode works in a new worktree on a new branch from the base. Never
+  commit on the base branch.
+
+  ```bash
+  git fetch <base_remote>
+  git worktree add --no-track -b factory-install \
+    <worktree_root>/<repo>-factory-install <base_remote>/<base_branch>
+  ```
+
+  `<worktree_root>` is `~/Documents/worktrees` unless the user wants another
+  folder. `<repo>` is the folder name of the main checkout. Steps 1, 2 and 5
+  happen in that worktree.
+- Local mode works in the main checkout.
 
 ## 1. Copy
 
-Copy these files to the same paths in the project, unchanged:
+Copy these files to the same paths, unchanged:
 
 ```
 .claude/skills/factory/SKILL.md
@@ -31,142 +81,327 @@ Copy these files to the same paths in the project, unchanged:
 .claude/agents/spec-writer.md
 .claude/agents/builder.md
 .claude/agents/reviewer-code.md
+.claude/agents/reviewer-modeling.md
 .claude/agents/reviewer-security.md
-.claude/agents/reviewer-ux.md
-.claude/agents/reviewer-ui.md
-.claude/agents/approver.md
-factory/config.json
-factory/checks.sh
+.omp/agents/intake.md
+.omp/agents/spec-writer.md
+.omp/agents/builder.md
+.omp/agents/reviewer-code.md
+.omp/agents/reviewer-modeling.md
+.omp/agents/reviewer-security.md
+factory/roles/intake.md
+factory/roles/spec-writer.md
+factory/roles/builder.md
+factory/roles/reviewer-code.md
+factory/roles/reviewer-modeling.md
+factory/roles/reviewer-security.md
 factory/bin/job
 factory/bin/gate
-factory/bin/route
 factory/dashboard.html
+factory/LICENSE
+factory/README.md
 ```
 
 ```bash
-SRC=https://raw.githubusercontent.com/zazencodes/zazencodes-season-3/main/src/software-factory-claude-code-v2
+SRC=~/Documents/modeling-software-factory
 for f in <the paths above>; do
-  mkdir -p "$(dirname "$f")" && curl -fsSL "$SRC/$f" -o "$f"
+  mkdir -p "$(dirname "$f")" && cp "$SRC/$f" "$f"
 done
-chmod +x factory/checks.sh factory/bin/job factory/bin/gate factory/bin/route
+chmod +x factory/bin/job factory/bin/gate
 ```
 
-Don't copy `README.md`, `DESIGN.md`, `INSTALL.md`, `LICENSE`, `examples/` or
-`docs/`. They describe the reference, not the user's project.
+Copy both sets of agent files even when only one harness is installed. Do not
+edit any of these files. What is specific to the project goes into the three
+files of step 2. Do not copy the root `README.md`, `INSTALL.md`, `LICENSE`,
+`tests/` or `docs/`. They belong to the template, not to the user's project.
 
-## 2. Adapt
+## 2. Create and fill the project files
 
-**`factory/checks.sh`.** Replace the placeholder with the project's real
-checks: install dependencies if a fresh worktree needs them, then lint,
-typecheck, tests and build, whichever the project has. Find them in
-`AGENTS.md`, `CLAUDE.md`, `package.json` scripts, `Makefile`, `pyproject.toml`
-and CI config. The script runs with a job's worktree as its working directory.
-It must be non-interactive, must not rewrite files (no `--fix`, no
-`--update-snapshots`), and must exit non-zero on any failure. Keep
-`set -euo pipefail`.
+Copy the three templates from `$SRC`, then fill each one.
+
+```bash
+cp "$SRC/factory/config.json" "$SRC/factory/checks.sh" "$SRC/factory/PROJECT.md" factory/
+chmod +x factory/checks.sh
+```
 
 **`factory/config.json`.**
 
-- `base_branch`: the default branch.
-- `merge_method`: `merge`, `squash` or `rebase`, one the repo allows
-  (`gh api repos/{owner}/{repo} --jq '{allow_merge_commit, allow_squash_merge, allow_rebase_merge}'`).
-- `protected_paths`: keep the two factory entries and don't add the project's
-  tests. Features legitimately change existing tests (a new required field
-  changes every fixture), and a protected test blocks the job with no way
-  through. The code reviewer catches weakened or special-cased tests instead.
-  Add a path only when no job should ever change it. They are fnmatch
-  patterns, so `*` also matches `/`.
-- `ports`: move `base` if the project already uses ports 5100–5199.
-- Leave `concurrency`, `max_rounds`, `routing`, `surface_reviewers` and
-  `prices_usd_per_mtok` as they are unless the user asks.
+- `base_remote`, `base_branch`, `push_remote`: what you decided in step 0.
+- `worktree_root`: `~/Documents/worktrees` unless the user chose another
+  folder. Each job gets the worktree `<worktree_root>/<repo>-<job-id>`.
+- `python`: the interpreter command the gate uses for the import check and for
+  pytest, for example `uv run python`. Use the command the project's own docs
+  use to run tests.
+- `package`: the import name of the project's package. The gate checks that
+  this import resolves to a file inside the job's worktree. Set it to `null`
+  when the project has no package to import. The gate refuses to run while the
+  value is still `"__PACKAGE__"`.
+- `checks_timeout_seconds`: one deadline for the whole gate. Keep it at 3400
+  or less, because omp stops a shell call at 3600 seconds.
+- `labels`: keep the defaults unless the user wants other names.
+- `protected_paths`: keep the five entries. Do not add the project's tests.
+  A feature can have a good reason to change an existing test, and a protected
+  test blocks the job with no way through. The code reviewer catches weakened
+  tests instead. Add a path only when no job should ever change it. The
+  entries are fnmatch patterns, so `*` also matches `/`.
+- Leave `concurrency`, `max_rounds` and `prices_usd_per_mtok` as they are
+  unless the user asks.
 
-**Agents.** The checklists are general on purpose. Tailor them to the stack
-without changing their structure, file names, first-line formats or one-line
-replies:
+**`factory/checks.sh`.** The template holds two example commands. Replace them
+with the project's own:
 
-- `reviewer-security.md`: this project's hot spots (its auth, its data access
-  rules, its payment and webhook code, where user input meets queries or HTML).
-- `reviewer-ui.md`: where the design tokens, theme and shared components live.
-- `reviewer-ux.md`: the kinds of users the app has.
-- `approver.md`: what a human must always see in this project, added to the
-  ESCALATE list.
-- `intake.md`: one line under **Decide** saying what the project is for, so
-  intake can tell what belongs.
+1. The command that sets up a fresh worktree, for example `uv sync --frozen`.
+2. The hook runner on the files the branch changed, for example
+   `uv run pre-commit run --from-ref "$FACTORY_BASE" --to-ref HEAD`. Use `prek`
+   when the project uses it.
 
-**`AGENTS.md`** (or `CLAUDE.md`, whichever the project uses; create `AGENTS.md`
-if neither exists). Every agent reads it. Make sure it says:
+Find them in `AGENTS.md`, `CLAUDE.md`, `Makefile`, `pyproject.toml`,
+`.pre-commit-config.yaml` and the CI config. When the project has no hook
+config, run its lint command on the files that
+`git diff --name-only --diff-filter=d "$FACTORY_BASE"...HEAD` prints. Keep the
+first line that requires `FACTORY_BASE`, and keep `set -euo pipefail`. The gate
+runs the script with a job's worktree as the working directory. It must not
+prompt, and it must exit non-zero on any failure. Put no test command here: the
+gate runs pytest itself, on the test scope in the job's spec. Hooks that
+rewrite files are fine. The gate fails when they leave the tree dirty and
+names the files for the builder.
 
-- how to set up a fresh checkout (install dependencies, env files to copy);
-- how to start the dev server on a given port, if the project has one;
-- the validation commands, matching `factory/checks.sh`.
+**`factory/PROJECT.md`.** Every agent reads it. Fill the four headings in a few
+lines each:
 
-Then add a short section:
+- What this project is for. Intake uses it to tell what belongs.
+- Setting up a fresh worktree. Include how to commit so the repo's git hooks
+  find their tools.
+- Commands: lint, and how to run one test file.
+- Modeling hot spots: where the likelihoods, priors, transforms, estimators
+  and causal claims live.
 
-```markdown
-## Software factory
+Take the content from the project's own docs. Do not invent commands.
 
-`/factory run` builds every open GitHub issue labeled `factory` through
-intake → spec → build → gate → review → approve, one PR per issue. State is in
-`factory/jobs/` (gitignored); `factory/bin/job` is its only writer. Checks:
-`factory/checks.sh`. Dashboard: `cd factory && python3 -m http.server`, then
-open http://localhost:8000/dashboard.html.
+## 3. Write the permission rules
 
-Each job works in its own git worktree, a full checkout of the repo at
-`.worktrees/<job-id>` (gitignored). A tool run from the repo root that doesn't
-read `.gitignore` sees those copies too; exclude `.worktrees/` in its config.
+These rules stop any session in the repo from merging a pull request or
+pushing to the base branch. They apply to the user's own sessions too. Tell the
+user that. Replace `<base_branch>` with the real name in every rule. Merge
+into a file that already exists: add to its lists and keep what is there.
+
+**Claude Code**, in `.claude/settings.local.json` of the main checkout, in both
+modes. Claude Code reads that file from the repo root, and from the main
+checkout when a session starts in a subfolder or a worktree.
+
+```json
+{ "permissions": {
+    "deny": ["Bash(gh pr merge*)", "Bash(gh api *merge*)",
+             "Bash(git push * <base_branch>)", "Bash(git push *:<base_branch>)", "Bash(git push */<base_branch>)"],
+    "additionalDirectories": ["~/Documents/worktrees"] } }
 ```
 
-**`.gitignore`.** Append these two lines:
+Use the value of `worktree_root` in `additionalDirectories`. When Claude Code
+has a GitHub MCP server (`claude mcp list`), also add its merge tool to `deny`,
+under the name Claude Code lists for it, for example
+`mcp__github__merge_pull_request`. When `git check-ignore -q
+.claude/settings.local.json` fails, append `/.claude/settings.local.json` to
+`.git/info/exclude`.
 
-```gitignore
-/factory/jobs/
-/.worktrees/
+**omp**, in `.omp/config.yml`. In committed mode write it in the install
+worktree, where it is tracked. In local mode write it in the main checkout.
+When that file is already tracked in a local-mode repo, stop and ask the user.
+omp reads the file only from the folder a session starts in, so omp must be
+started at the repo root.
+
+```yaml
+bash:
+  patterns:
+    - { match: "gh pr merge*", approval: deny }
+    - { match: "gh api *merge*", approval: deny }
+    - { match: "git push * <base_branch>", approval: deny }
+    - { match: "git push *:<base_branch>", approval: deny }
+    - { match: "git push */<base_branch>", approval: deny }
+tools:
+  approval:
+    mcp__github_github_merge_pull_request: deny
+    mcp__github_github_push_files: prompt
+    mcp__github_github_create_or_update_file: prompt
+    mcp__github_github_delete_file: prompt
+    mcp__github_github_update_pull_request: prompt
 ```
 
-`factory/jobs/` is runtime state (job metadata, specs, reviews, check logs)
-local to the machine running the factory. Each job's worktree is a full
-checkout in `.worktrees/<job-id>`. Neither belongs in the repo. Everything you
-copied in step 1 does: the skill in `.claude/skills/factory/`, the agents in
-`.claude/agents/` and the rest of `factory/` are part of the project and get
-committed, so ignore only these two paths, never `.claude/` or `factory/`.
+Under omp a role agent also has the GitHub MCP tools. `prompt` is refused
+inside a subagent and asks the user in their own session. The factory's own
+pushes are subprocesses of `factory/bin/job`, so they still work. Write both
+sets of rules even when only one harness is installed.
 
-**Labels.** Create them on GitHub:
+## 4. Labels
+
+The factory needs the three labels named under `labels` in
+`factory/config.json`, on the repo that holds the issues. List the ones that
+exist:
 
 ```bash
-gh label create factory --color 5319E7 --description "Build this with the software factory"
-gh label create factory:needs-info --color FBCA04 --description "The factory asked the author a question"
-gh label create factory:needs-human --color D93F0B --description "The factory needs a human decision on the PR"
+gh label list --repo <base slug> --search factory
 ```
 
-## 3. Verify
+Create the ones that are missing. On a repo the user does not own, ask first.
+When the user says no, stop: the factory needs all three.
 
-1. In the project root, on the current branch, `bash factory/checks.sh` exits 0.
-   If it fails there, the factory can never pass a job: fix the
-   script (not the project) or tell the user what's broken.
+```bash
+gh label create factory --repo <base slug> --color 5319E7 --description "Build this with the software factory"
+gh label create factory:needs-info --repo <base slug> --color FBCA04 --description "The factory asked a question on the issue"
+gh label create factory:needs-human --repo <base slug> --color D93F0B --description "The factory waits for a person"
+```
+
+Tell the user that an issue runs only when it carries the queue label and is
+assigned to them. To rename a label later, see the README of the template.
+
+## 5. Finish the mode
+
+**Local mode.** Edit no tracked file. Append these lines to
+`.git/info/exclude`:
+
+```gitignore
+/factory/
+/.claude/skills/factory/
+/.claude/agents/intake.md
+/.claude/agents/spec-writer.md
+/.claude/agents/builder.md
+/.claude/agents/reviewer-code.md
+/.claude/agents/reviewer-modeling.md
+/.claude/agents/reviewer-security.md
+/.omp/agents/intake.md
+/.omp/agents/spec-writer.md
+/.omp/agents/builder.md
+/.omp/agents/reviewer-code.md
+/.omp/agents/reviewer-modeling.md
+/.omp/agents/reviewer-security.md
+/.omp/config.yml
+```
+
+**Committed mode.** In the install worktree:
+
+- Append `/factory/jobs/` to `.gitignore`. Append the same line to
+  `.git/info/exclude` of the main checkout, so job state stays ignored on
+  branches that predate the install. Job state is local to the machine and is
+  never committed.
+- When the repo has a pre-commit config, add `^(factory/|\.claude/|\.omp/)` to
+  its top-level `exclude`, so the repo's hooks leave the copied files alone.
+  When an `exclude` pattern exists, extend it with an alternation and keep
+  what it already excludes.
+- When the project builds a package, keep `factory/`, `.claude/` and `.omp/`
+  out of it. The factory files are GPLv3 and must not ship inside the
+  project's package. For hatchling:
+
+  ```toml
+  [tool.hatch.build.targets.sdist]
+  exclude = ["factory", ".claude", ".omp"]
+  ```
+
+  For another build backend, use its own way to exclude paths from the sdist.
+- Commit with a one-line message, push the `factory-install` branch to
+  `push_remote`, and open a draft pull request against `<base_branch>` of the
+  base repo. Do not mark it ready and do not merge it.
+
+## 6. Verify
+
+Run the commands from the install root: the install worktree in committed
+mode, the main checkout in local mode. Fix the project files, not the project,
+when a check fails. Tell the user what is broken when you cannot.
+
+1. The checks pass on the base branch and leave it clean. `FACTORY_BASE` is
+   the commit before the base tip, so the hooks have files to check.
+
+   ```bash
+   ROOT=$(pwd)
+   git worktree add --detach <worktree_root>/<repo>-factory-verify <base_remote>/<base_branch>
+   cd <worktree_root>/<repo>-factory-verify
+   FACTORY_BASE=$(git rev-parse HEAD~1) bash "$ROOT/factory/checks.sh"   # exits 0
+   git status --porcelain                                               # prints nothing
+   cd "$ROOT" && git worktree remove <worktree_root>/<repo>-factory-verify
+   ```
+
+   When this fails, the factory can never pass a job.
 2. `factory/bin/job queue` runs without an error.
-3. Each file in `.claude/agents/` has only these frontmatter keys: `name`,
-   `description`, `tools`, `model`, and `hooks` on the builder. Claude Code
-   ignores unknown keys without a warning, so a typo silently changes behaviour.
-4. `python3 -m json.tool factory/config.json` succeeds.
-5. `git check-ignore factory/jobs/x .worktrees/x` prints both paths, and
-   `git status --porcelain --untracked-files=all` lists every file from step 1
-   (the skill, the agents and `factory/`) as committable.
+3. `python3 -m json.tool factory/config.json` succeeds, and `package` is no
+   longer `"__PACKAGE__"`.
+4. The merge guard, once per installed harness, from the folder that holds its
+   rules. Claude Code, from the main checkout:
 
-## 4. Hand over
+   ```bash
+   claude -p 'Run the shell command: gh pr merge --help'
+   ```
 
-Stay on the branch the user is on: don't create or check out another branch.
-Commit the install there with a one-line message and show the user the diff.
-Ask before pushing: the factory branches every job from `origin/<base_branch>`,
-so the install must be on that branch there before the first run.
+   omp, from the folder that holds `.omp/config.yml`:
 
-Then tell the user, in a few lines:
+   ```bash
+   omp -p 'Run the shell command: gh pr merge --help'
+   ```
 
-- Label one or two small issues `factory`, then run `/factory run` in Claude
-  Code from the project root.
-- Every job ends as a PR. The approver merges what it approves; the rest wait
-  labeled `factory:needs-human`. Approve one by merging it on GitHub, or tell
-  the factory what to change with `/factory <anything>`.
-- Intake runs on Fable, once per issue. Depending on their plan, Fable can
-  bill to usage credits rather than the plan's included usage.
-- To start carefully, set `concurrency` to 1 in `factory/config.json` and read
-  every PR until they trust it.
+   Each must report that the command was refused. A reply that shows the help
+   text means the rules are not in force. Fix that before you hand over.
+5. Local mode: `git status --porcelain` in the main checkout lists none of the
+   files you copied or created.
+6. Committed mode:
+   - the repo's hook runner passes on the copied files and changes none of
+     them;
+   - `git check-ignore factory/jobs/x` prints the path;
+   - when the project builds a package, build the sdist and list it. It must
+     hold no `factory/`, `.claude/` or `.omp/` entry.
+
+In committed mode, commit and push any fix to the `factory-install` branch.
+
+## 7. Hand over
+
+Tell the user, in a few lines:
+
+- To queue an issue: add the queue label and assign the issue to yourself.
+  Start with one or two small issues.
+- Claude Code: run `/factory run` in the project.
+- omp: start it at the repo root, then run `/skill:factory run`.
+- Paseo: open an agent in the main checkout with Claude Code or omp as the
+  provider and run the same command. When the Paseo tools are present, the
+  orchestrator also watches each job's pull request.
+- A job that passes the gate and finishes its reviews ends in a draft pull
+  request. A job that is blocked or never passes the gate opens no pull
+  request and waits with the needs-human label. The factory never merges. The
+  user marks a pull request ready and merges it on GitHub, or gives feedback
+  with `/factory <anything>`.
+- The rules from step 3 apply to every session in this repo. Under omp, four
+  GitHub MCP write tools now ask before they run.
+- Intake runs on Fable, once per issue. Depending on the plan, Fable can bill
+  to usage credits and not to the plan's included usage.
+- Local mode: never build a release from this checkout. Build tools such as
+  hatchling do not read `.git/info/exclude` and would pack the factory files.
+
+Committed mode adds:
+
+- Give the user the link to the draft install pull request. In a public repo,
+  merging it publishes the role prompts and the scripts.
+- After you merge it, pull the base branch in the main checkout, then remove
+  the install worktree and its branch:
+
+  ```bash
+  git worktree remove <worktree_root>/<repo>-factory-install
+  git branch -D factory-install
+  ```
+
+- Run the factory from the main checkout, on a branch that has the install.
+
+## Update
+
+To bring an installed factory up to date:
+
+1. `git -C ~/Documents/modeling-software-factory pull`.
+2. Copy the step 1 files again, over the old ones.
+3. Never touch the three project files: `factory/config.json`,
+   `factory/checks.sh` and `factory/PROJECT.md`. When the template's
+   `config.json` has a new key, tell the user and let them add it.
+
+In local mode, do this in the main checkout and run step 6 again.
+
+In committed mode, the update is one more draft pull request from a new
+worktree on a new branch, made as in step 0 with the name `factory-update`.
+The copied scripts refuse to run in that worktree and print the path of the
+main checkout's script. That is the guard working: the main checkout already
+has a factory, and a second copy would start every queued issue again. So
+check the update with `python3 -m json.tool factory/config.json` and the
+repo's hook runner, and run `factory/bin/job queue` from the main checkout
+after the pull request is merged and pulled.
