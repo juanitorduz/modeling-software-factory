@@ -3,17 +3,17 @@
 
 Every stage change goes through `advance`, which checks the files that justify
 it and refuses anything else. GitHub side effects that belong to a transition
-(labels, comments, the worktree, the merge) happen here too, so the
-orchestrator never improvises them.
+(labels, comments, the worktree, the push, the draft PR) happen here too, so
+the orchestrator never improvises them. This script is the only code that
+talks to GitHub for the factory. It never marks a PR ready and never lands one.
 
 Usage:
-  job queue                      what /factory run should do with each labeled issue
-  job create <issue>             new job for an open `factory` issue; prints the job id
+  job queue                      what /factory run should do with each labeled issue assigned to you
+  job create <issue>             new job and worktree for an open, labeled issue assigned to you; prints the job id
   job advance <job> <stage>      move a job to <stage>, or refuse
-  job merge <job>                APPROVE → sync with the base branch, gate, merge the PR
+  job answer <job>               needs-info → intake, with your answer (stdin) posted on the issue
   job feedback <job>             needs-human → build, with your feedback (stdin) as feedback-<k>.md
   job reject <job>               needs-info or needs-human → rejected, with your reason (stdin) as rejection.md
-  job agents <job> <json>        record the routed agent set (called by factory/bin/route)
   job sync <job>                 refresh reviews, gate and cost from the job's files
   job summary [<job>...]         table of jobs: issue, stage, PR, cost, time
 
@@ -30,12 +30,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+# Worktree guard: a job worktree can hold its own copy of the factory, with an
+# empty job store. Only the main checkout's copy may run.
+_common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                         cwd=REPO, capture_output=True, text=True).stdout.strip()
+MAIN = Path(_common).resolve().parent if _common else REPO
+if MAIN != REPO and (MAIN / "factory" / "bin" / "job").exists():
+    print(f"job: this copy is in a linked worktree; run {MAIN / 'factory' / 'bin' / 'job'}", file=sys.stderr)
+    sys.exit(1)
+
 FACTORY = REPO / "factory"
 JOBS = FACTORY / "jobs"
-BIN = FACTORY / "bin"
 CONFIG = json.loads((FACTORY / "config.json").read_text())
 LABELS = CONFIG["labels"]
 BASE = CONFIG["base_branch"]
+BASE_REMOTE = CONFIG["base_remote"]  # its repo holds the issues and receives the PR
+PUSH_REMOTE = CONFIG["push_remote"]  # job branches go here
+BASE_REF = f"{BASE_REMOTE}/{BASE}"
 MARKER = "<!-- factory -->"
 
 TRANSITIONS = {
@@ -44,14 +55,12 @@ TRANSITIONS = {
     "spec": {"build"},
     "build": {"gate", "needs-human"},
     "gate": {"review", "build", "needs-human"},
-    "review": {"approve", "build", "needs-human"},
-    "approve": {"merging", "needs-human"},
-    "merging": {"needs-human"},
+    "review": {"build", "needs-human"},
     "needs-human": {"build", "rejected"},
 }
 TERMINAL = {"merged", "rejected"}
-# Any unfinished job can move to merged once its PR is merged on GitHub,
-# whether the factory merged it or a person did mid-round.
+# Any unfinished job can move to merged once a person has merged its PR on
+# GitHub, also mid-round.
 WAITING = {"needs-info", "needs-human"}
 CONCURRENCY = CONFIG["concurrency"]
 
@@ -82,6 +91,23 @@ def gh(*args):
 
 def gh_json(*args):
     return json.loads(gh(*args))
+
+
+def repo_slug(remote):
+    """owner/repo of a remote, from its URL."""
+    url = run(["git", "remote", "get-url", remote]).stdout.strip()
+    m = re.search(r"[:/]([^/:]+/[^/]+?)(?:\.git)?/?$", url)
+    if not m:
+        raise Refused(f"can't read owner/repo from remote {remote}: {url}")
+    return m.group(1)
+
+
+# Every gh call targets the repo that holds the issues.
+try:
+    os.environ["GH_REPO"] = repo_slug(BASE_REMOTE)
+    NO_BASE_REPO = None
+except Refused as e:
+    NO_BASE_REPO = str(e)  # main() refuses every command but --help
 
 
 _operator = None
@@ -187,7 +213,7 @@ def quote(text):
 
 def fetch_issue(number):
     return gh_json("issue", "view", str(number), "--json",
-                   "number,title,body,author,labels,state,url,comments")
+                   "number,title,body,author,labels,state,url,comments,assignees")
 
 
 def write_issue_md(job):
@@ -285,8 +311,9 @@ def cost_usd(job):
                       + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0))
             if tokens == 0:
                 continue
+            # shortcut: cost counts Claude Code transcripts only; omp runs show $0.00.
             if model not in prices:
-                die(f"no price for model {model} in factory/config.json prices_usd_per_mtok")
+                continue
             p = prices[model]
             split = u.get("cache_creation") or {}
             write_1h = split.get("ephemeral_1h_input_tokens", 0)
@@ -318,7 +345,7 @@ def sync(job):
         rd = round_dir(job)
         gate = header(rd / "checks.md").get("GATE") if (rd / "checks.md").exists() else None
         job["gate"] = gate
-        if job["agents"] and job["stage"] in {"review", "approve", "merging", "merged", "needs-human"}:
+        if job["agents"] and job["stage"] in {"review", "merged", "needs-human"}:
             job["reviews"] = {}
             for r in reviewers(job):
                 line = first_line(rd / f"review-{r}.md")
@@ -337,7 +364,7 @@ def require(cond, msg):
 
 
 def escalate(job, why):
-    """Write decision.md for an escalation the approver didn't make."""
+    """Write decision.md for a job that stops without finishing its reviews."""
     (job_dir(job["id"]) / "decision.md").write_text(f"ESCALATE\n\n## Why\n{why}\n")
 
 
@@ -364,6 +391,43 @@ def next_round(job):
     job["reviews"] = {}
 
 
+def role_reviewers(surfaces):
+    """Every job gets `code`, plus one reviewer per surface that has a role file."""
+    names = ["code"]
+    for s in surfaces:
+        if not (FACTORY / "roles" / f"reviewer-{s}.md").exists():
+            have = sorted(p.name for p in (FACTORY / "roles").glob("reviewer-*.md"))
+            raise Refused(f"intake.md names surface {s!r}, but factory/roles/reviewer-{s}.md doesn't exist. "
+                          f"Reviewer role files: {', '.join(have) or 'none'}")
+        if s not in names:
+            names.append(s)
+    return names
+
+
+def open_pr(job, changes):
+    """End the review rounds: decision.md, push the branch, open or update the draft PR."""
+    d = job_dir(job["id"])
+    lines = [f"- {r}: {v}, round {job['round']}" for r, v in job["reviews"].items()]
+    (d / "decision.md").write_text(("ESCALATE" if changes else "READY") + "\n\n" + "\n".join(lines) + "\n")
+    git(job, "push", PUSH_REMOTE, job["branch"])
+    body = (f"{'Part of' if job['intake']['rescoped'] else 'Closes'} #{job['issue']}\n\n"
+            f"{(d / 'pr.md').read_text().strip()}\n")
+    # Look before creating: a crash after `gh pr create` leaves a PR that job.json doesn't know.
+    prs = gh_json("pr", "list", "--head", job["branch"], "--state", "open", "--json", "number,url")
+    if prs:
+        job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
+        gh("pr", "edit", str(job["pr"]), "--body", body)
+    else:
+        h1 = re.search(r"^# (.+)$", (d / "spec.md").read_text(), re.M)
+        push_slug = repo_slug(PUSH_REMOTE)
+        head = job["branch"] if push_slug == os.environ["GH_REPO"] else f"{push_slug.split('/')[0]}:{job['branch']}"
+        url = gh("pr", "create", "--draft", "--head", head, "--base", BASE,
+                 "--title", h1.group(1).strip() if h1 else job["title"], "--body", body).strip().splitlines()[-1]
+        job["pr"], job["pr_url"] = int(url.rstrip("/").rsplit("/", 1)[1]), url
+    if changes:
+        comment("pr", job["pr"], f"Draft, not ready: the {', '.join(changes)} review still asks for changes.")
+
+
 def advance(job, stage):
     old = job["stage"]
     require(stage in TRANSITIONS.get(old, set()) or (stage == "merged" and old not in TERMINAL),
@@ -376,6 +440,8 @@ def advance(job, stage):
         require(job["pr"] and pr_state(job) == "MERGED", "the PR isn't merged")
         if old == "needs-human":
             label("issue", job["issue"], remove=LABELS["needs_human"])
+        # GitHub may already have deleted the branch.
+        run(["git", "push", PUSH_REMOTE, "--delete", job["branch"]], check=False)
 
     elif stage == "rejected" and old in WAITING:
         require((d / "rejection.md").exists(), "use `job reject` to reject a waiting job")
@@ -385,25 +451,21 @@ def advance(job, stage):
         label("issue", job["issue"], remove=f"{LABELS['queue']},{waiting}")
         if job["pr"]:
             gh("pr", "close", str(job["pr"]))
-            run(["git", "push", "origin", "--delete", job["branch"]], check=False)
+            run(["git", "push", PUSH_REMOTE, "--delete", job["branch"]], check=False)
 
     elif old == "intake":
         want = {"needs-info": "NEEDS-INFO", "rejected": "REJECT", "spec": "ACCEPT"}[stage]
         require(decision == want, f"intake.md says DECISION: {decision}, not {want}")
         title = f"### Factory intake: {decision}"
         if stage == "spec":
-            require(job["agents"], "route the job first: factory/bin/route " + job["id"])
             i = job["intake"]
+            job["agents"] = {"reviewers": role_reviewers(i["surfaces"])}
             title += f" (risk {i['risk']}, surfaces: {', '.join(i['surfaces']) or 'none'})"
         comment("issue", job["issue"], f"{title}\n\n{intake_body()}")
         if stage == "needs-info":
             label("issue", job["issue"], add=LABELS["needs_info"])
         elif stage == "rejected":
             label("issue", job["issue"], remove=LABELS["queue"])
-        else:
-            run(["git", "fetch", "origin", BASE])
-            Path(job["worktree"]).parent.mkdir(parents=True, exist_ok=True)
-            run(["git", "worktree", "add", "-b", job["branch"], job["worktree"], f"origin/{BASE}"])
 
     elif old == "needs-info":
         require_slot(job["id"])
@@ -420,18 +482,10 @@ def advance(job, stage):
     elif old == "build" and stage == "gate":
         status = first_line(d / "build.md")
         require(status == "STATUS: READY", f"build.md starts with {status!r}, not STATUS: READY")
+        require((d / "pr.md").exists(), "pr.md doesn't exist")  # asked for here, so the builder can still write it
         require(not git(job, "status", "--porcelain").stdout.strip(), "the worktree has uncommitted changes")
-        require(int(git(job, "rev-list", "--count", f"origin/{BASE}..HEAD").stdout) > 0,
-                f"{job['branch']} has no commits on top of origin/{BASE}")
-        git(job, "fetch", "origin", job["branch"], check=False)
-        head = git(job, "rev-parse", "HEAD").stdout.strip()
-        res = git(job, "rev-parse", f"origin/{job['branch']}", check=False)
-        remote = res.stdout.strip() if res.returncode == 0 else ""
-        require(head == remote, f"{job['branch']} isn't pushed: local {head[:7]}, origin {remote[:7] or 'missing'}")
-        if not job["pr"]:
-            prs = gh_json("pr", "list", "--head", job["branch"], "--state", "open", "--json", "number,url")
-            require(len(prs) == 1, f"expected one open PR from {job['branch']}, found {len(prs)}")
-            job["pr"], job["pr_url"] = prs[0]["number"], prs[0]["url"]
+        require(int(git(job, "rev-list", "--count", f"{BASE_REF}..HEAD").stdout) > 0,
+                f"{job['branch']} has no commits on top of {BASE_REF}")
 
     elif old == "build":  # → needs-human
         status = first_line(d / "build.md")
@@ -453,31 +507,22 @@ def advance(job, stage):
             require(last == (stage == "needs-human"),
                     f"round {job['round']} of {job['round_limit']}: go to {'needs-human' if last else 'build'}")
             if last:
-                escalate(job, f"The gate failed in round {job['round']}, the last allowed round. "
-                              f"See round-{job['round']}/checks.md.")
+                escalate(job, f"The gate failed in round {job['round']}, the last allowed round.")
             else:
                 next_round(job)
 
     elif old == "review":
         check_reviews_done(job)
         changes = [r for r, v in job["reviews"].items() if v == "CHANGES"]
-        if stage == "approve":
-            require(not changes, f"reviews want CHANGES: {', '.join(changes)}")
+        last = job["round"] >= job["round_limit"]
+        if stage == "build":
+            require(changes, "every review passed: go to needs-human")
+            require(not last, f"round {job['round']} of {job['round_limit']}: go to needs-human")
+            next_round(job)
         else:
-            require(changes, "every review passed")
-            last = job["round"] >= job["round_limit"]
-            require(last == (stage == "needs-human"),
-                    f"round {job['round']} of {job['round_limit']}: go to {'needs-human' if last else 'build'}")
-            if last:
-                escalate(job, f"Review rounds exhausted. Outstanding CHANGES in round-{job['round']}/ "
-                              f"from: {', '.join(changes)}.")
-            else:
-                next_round(job)
-
-    elif old == "approve":
-        want = "APPROVE" if stage == "merging" else "ESCALATE"
-        line = first_line(d / "decision.md")
-        require(line == want, f"decision.md starts with {line!r}, not {want}")
+            require(not changes or last, f"round {job['round']} of {job['round_limit']}: go to build")
+            require((d / "pr.md").exists(), "pr.md doesn't exist")
+            open_pr(job, changes)
 
     elif old == "needs-human":
         feedback = sorted(d.glob("feedback-*.md"))
@@ -488,13 +533,12 @@ def advance(job, stage):
         label("issue", job["issue"], remove=LABELS["needs_human"])
 
     if stage == "needs-human":
-        body = f"### Factory: needs a human\n\n{(d / 'decision.md').read_text().split(chr(10), 1)[1].strip()}"
-        if job["pr"]:
-            if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
-                gh("pr", "ready", str(job["pr"]))
-            comment("pr", job["pr"], body)
-        else:
-            comment("issue", job["issue"], body)
+        if old != "review":  # blocked, or the gate failed: no push, the decision goes where people already look
+            body = f"### Factory: needs a human\n\n{(d / 'decision.md').read_text().split(chr(10), 1)[1].strip()}"
+            if job["pr"]:
+                comment("pr", job["pr"], body)
+            else:
+                comment("issue", job["issue"], body)
         label("issue", job["issue"], add=LABELS["needs_human"])
 
     if stage in TERMINAL and Path(job["worktree"]).exists():
@@ -527,15 +571,27 @@ def cmd_create(number):
         die(f"issue #{number} is {issue['state'].lower()}")
     if LABELS["queue"] not in {l["name"] for l in issue["labels"]}:
         die(f"issue #{number} isn't labeled {LABELS['queue']}")
+    if operator() not in {a["login"] for a in issue["assignees"]}:
+        die(f"issue #{number} isn't assigned to @{operator()}")
     JOBS.mkdir(parents=True, exist_ok=True)
     numbers = [int(p.name.split("-")[0]) for p in JOBS.iterdir() if p.name[:3].isdigit()]
     job_id = f"{max(numbers, default=0) + 1:03d}-{slugify(issue['title'])}"
+    branch = f"factory/{job_id}"
+    worktree = Path(CONFIG["worktree_root"]).expanduser() / f"{MAIN.name}-{job_id}"
+    # The worktree exists before intake, so intake reads the base branch and
+    # not whatever the main checkout has checked out.
+    try:
+        run(["git", "fetch", BASE_REMOTE, BASE])
+        worktree.parent.mkdir(parents=True, exist_ok=True)
+        run(["git", "worktree", "add", "--no-track", "-b", branch, str(worktree), BASE_REF])
+    except Refused as e:
+        die(str(e))
     job_dir(job_id).mkdir()
     job = {
         "id": job_id, "issue": issue["number"], "title": issue["title"], "issue_url": issue["url"],
         "pr": None, "pr_url": None,
-        "branch": f"factory/{job_id}",
-        "worktree": str(REPO / ".worktrees" / job_id),
+        "branch": branch,
+        "worktree": str(worktree),
         "stage": "intake", "round": 0, "round_limit": CONFIG["max_rounds"],
         "intake": None, "agents": None, "gate": None, "reviews": {},
         "cost_usd": 0.0, "started": now(), "ended": None,
@@ -553,7 +609,7 @@ def cmd_queue():
     for j in jobs.values():
         if j["stage"] not in TERMINAL and j["pr"] and pr_state(j) == "MERGED":
             save(advance(sync(j), "merged"))
-    issues = gh_json("issue", "list", "--label", LABELS["queue"], "--state", "open",
+    issues = gh_json("issue", "list", "--label", LABELS["queue"], "--assignee", "@me", "--state", "open",
                      "--limit", "200", "--json", "number,title")
     open_numbers = {i["number"] for i in issues}
     running_rows, replied_rows, new_rows, other_rows = [], [], [], []
@@ -568,7 +624,8 @@ def cmd_queue():
             else:
                 other_rows.append(("wait", n, j["id"], j["stage"], "waiting for the author"))
         elif j["stage"] == "needs-human":
-            other_rows.append(("wait", n, j["id"], j["stage"], f"merge PR #{j['pr']}, or give feedback"
+            other_rows.append(("wait", n, j["id"], j["stage"],
+                               f"review draft PR #{j['pr']}, mark it ready and merge it on GitHub, or give feedback"
                                if j["pr"] else "give feedback"))
         elif j["stage"] == "rejected":
             other_rows.append(("skip", n, j["id"], j["stage"], f"rejected; delete factory/jobs/{j['id']} to retry"))
@@ -592,49 +649,18 @@ def cmd_queue():
         print("\t".join(str(c) for c in row))
 
 
-def cmd_merge(job):
-    sync(job)
-    if job["stage"] == "approve":
-        save(advance(job, "merging"))
-    if job["stage"] != "merging":
-        die(f"{job['id']} is in {job['stage']}, not approve or merging")
-    if job["pr"] and pr_state(job) == "MERGED":
-        save(advance(sync(job), "merged"))
-        print(f"{job['id']}: merged PR #{job['pr']}")
-        return
-
-    def fail(why):
-        escalate(job, why)
-        save(advance(sync(job), "needs-human"))
-        print(f"{job['id']}: needs-human: {why.splitlines()[0]}")
-
-    git(job, "fetch", "origin", BASE)
-    merged = git(job, "merge", "--no-edit", f"origin/{BASE}", check=False)
-    if merged.returncode != 0:
-        git(job, "merge", "--abort", check=False)
-        return fail(f"The branch conflicts with {BASE}:\n\n```\n{merged.stdout.strip()}\n```")
-    gate = subprocess.run([str(BIN / "gate"), job["id"], "--merge"], capture_output=True, text=True)
-    if gate.returncode != 0:
-        return fail(f"The gate failed after syncing with {BASE}. "
-                    f"See round-{job['round']}/merge-checks.md.\n\n{gate.stdout.strip()}")
-    try:
-        git(job, "push", "origin", job["branch"])
-        if gh_json("pr", "view", str(job["pr"]), "--json", "isDraft")["isDraft"]:
-            gh("pr", "ready", str(job["pr"]))
-        gh("pr", "merge", str(job["pr"]), f"--{CONFIG['merge_method']}")
-    except Refused as e:
-        return fail(f"The merge failed:\n\n```\n{e}\n```")
-    # GitHub may already have deleted the branch on merge.
-    run(["git", "push", "origin", "--delete", job["branch"]], check=False)
-    save(advance(sync(job), "merged"))
-    print(f"{job['id']}: merged PR #{job['pr']}")
-
-
 def cmd_feedback(job, text):
     if job["stage"] != "needs-human":
         die(f"{job['id']} is in {job['stage']}, not needs-human")
     if not text.strip():
         die("no feedback on stdin")
+    if job["pr"]:
+        # The PR branch may hold commits a person pushed; the builder must start from them.
+        pulled = git(job, "pull", "--ff-only", PUSH_REMOTE, job["branch"], check=False)
+        if pulled.returncode != 0:
+            die(f"{job['id']}: can't fast-forward {job['branch']} to {PUSH_REMOTE}/{job['branch']}. "
+                f"Make the worktree branch match the PR branch, then give the feedback again.\n"
+                f"{(pulled.stderr or pulled.stdout).strip()}")
     d = job_dir(job["id"])
     k = len(list(d.glob("feedback-*.md"))) + 1
     (d / f"feedback-{k}.md").write_text(f"# Feedback {k}\n\nFrom @{operator()} after the job escalated.\n\n{text.strip()}\n")
@@ -652,11 +678,15 @@ def cmd_reject(job, text):
     print(f"{job['id']}: rejected")
 
 
-def cmd_agents(job, spec):
-    if job["stage"] != "intake" or (job["intake"] or {}).get("decision") != "ACCEPT":
-        die(f"{job['id']}: route only an intake job that intake ACCEPTed")
-    job["agents"] = json.loads(spec)
-    save(job)
+def cmd_answer(job, text):
+    if job["stage"] != "needs-info":
+        die(f"{job['id']} is in {job['stage']}, not needs-info")
+    if not text.strip():
+        die("no answer on stdin")
+    # No marker: this is a person's reply, and intake reads it as one.
+    gh("issue", "comment", str(job["issue"]), "--body", text.strip())
+    save(advance(sync(job), "intake"))
+    print(f"{job['id']}: intake")
 
 
 def elapsed(job):
@@ -684,6 +714,8 @@ def main(argv):
         print(__doc__.strip())
         return
     cmd, args = argv[0], argv[1:]
+    if NO_BASE_REPO:
+        die(NO_BASE_REPO)
     try:
         if cmd == "queue" and not args:
             cmd_queue()
@@ -693,14 +725,12 @@ def main(argv):
             job = advance(sync(resolve(args[0])), args[1])
             save(sync(job))
             print(f"{job['id']}: {job['stage']} (round {job['round']})")
-        elif cmd == "merge" and len(args) == 1:
-            cmd_merge(resolve(args[0]))
+        elif cmd == "answer" and len(args) == 1:
+            cmd_answer(resolve(args[0]), sys.stdin.read())
         elif cmd == "feedback" and len(args) == 1:
             cmd_feedback(resolve(args[0]), sys.stdin.read())
         elif cmd == "reject" and len(args) == 1:
             cmd_reject(resolve(args[0]), sys.stdin.read())
-        elif cmd == "agents" and len(args) == 2:
-            cmd_agents(sync(resolve(args[0])), args[1])
         elif cmd == "sync" and len(args) == 1:
             job = sync(resolve(args[0]))
             save(job)
