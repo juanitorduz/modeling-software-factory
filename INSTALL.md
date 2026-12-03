@@ -193,20 +193,25 @@ checkout when a session starts in a subfolder or a worktree.
 
 ```json
 { "permissions": {
-    "deny": ["Bash(gh pr merge*)", "Bash(gh api *merge*)",
-             "Bash(git push * <base_branch>)", "Bash(git push * <base_branch> *)",
-             "Bash(git push *:<base_branch>)", "Bash(git push *:<base_branch> *)",
-             "Bash(git push */<base_branch>)", "Bash(git push */<base_branch> *)"],
+    "deny": ["Bash(gh pr merge*)", "Bash(gh * pr merge*)", "Bash(gh api *merge*)",
+             "Bash(git *push * <base_branch>)", "Bash(git *push * <base_branch> *)",
+             "Bash(git *push *:<base_branch>)", "Bash(git *push *:<base_branch> *)",
+             "Bash(git *push */<base_branch>)", "Bash(git *push */<base_branch> *)",
+             "Bash(git *push * +<base_branch>*)"],
+    "ask": ["Bash(gh pr ready*)", "Bash(gh * pr ready*)"],
     "additionalDirectories": ["~/Documents/worktrees"] },
   "env": { "BASH_MAX_TIMEOUT_MS": "1320000" } }
 ```
 
-Use the value of `worktree_root` in `additionalDirectories`. Set
-`BASH_MAX_TIMEOUT_MS` to `(checks_timeout_seconds + 120) * 1000`: Claude Code
-stops a foreground shell call after 10 minutes unless this ceiling is raised,
-and the gate runs in the foreground. When Claude Code has a GitHub MCP server
-(`claude mcp list`), also add its merge tool to `deny`, under the name Claude
-Code lists for it, for example `mcp__github__merge_pull_request`. When
+The `deny` rules stop a merge and a push to the base branch, also with
+`git -C <dir>`, a `+` refspec or trailing arguments. The `ask` rules make
+marking a pull request ready a question for the user. Use the value of
+`worktree_root` in `additionalDirectories`. Set `BASH_MAX_TIMEOUT_MS` to
+`(checks_timeout_seconds + 120) * 1000`: Claude Code stops a foreground shell
+call after 10 minutes unless this ceiling is raised, and the gate runs in the
+foreground. When Claude Code has a GitHub MCP server (`claude mcp list`), also
+add its merge tool to `deny`, under the name Claude Code lists for it, for
+example `mcp__github__merge_pull_request`. When
 `git check-ignore -q .claude/settings.local.json` fails, append
 `/.claude/settings.local.json` to `.git/info/exclude`.
 
@@ -220,13 +225,17 @@ started at the repo root.
 bash:
   patterns:
     - { match: "gh pr merge*", approval: deny }
+    - { match: "gh * pr merge*", approval: deny }
     - { match: "gh api *merge*", approval: deny }
-    - { match: "git push * <base_branch>", approval: deny }
-    - { match: "git push *:<base_branch>", approval: deny }
-    - { match: "git push */<base_branch>", approval: deny }
-    - { match: "git push * <base_branch> *", approval: deny }
-    - { match: "git push *:<base_branch> *", approval: deny }
-    - { match: "git push */<base_branch> *", approval: deny }
+    - { match: "git *push * <base_branch>", approval: deny }
+    - { match: "git *push * <base_branch> *", approval: deny }
+    - { match: "git *push *:<base_branch>", approval: deny }
+    - { match: "git *push *:<base_branch> *", approval: deny }
+    - { match: "git *push */<base_branch>", approval: deny }
+    - { match: "git *push */<base_branch> *", approval: deny }
+    - { match: "git *push * +<base_branch>*", approval: deny }
+    - { match: "gh pr ready*", approval: prompt }
+    - { match: "gh * pr ready*", approval: prompt }
 tools:
   approval:
     mcp__github_github_merge_pull_request: deny
@@ -234,12 +243,20 @@ tools:
     mcp__github_github_create_or_update_file: prompt
     mcp__github_github_delete_file: prompt
     mcp__github_github_update_pull_request: prompt
+    mcp__github_github_create_pull_request: prompt
+    mcp__github_github_add_issue_comment: prompt
+    mcp__github_github_issue_write: prompt
 ```
 
 Under omp a role agent also has the GitHub MCP tools. `prompt` is refused
 inside a subagent and asks the user in their own session. The factory's own
 pushes are subprocesses of `factory/bin/job`, so they still work. Write both
 sets of rules even when only one harness is installed.
+
+These are pattern rules, not a sandbox. They cover the usual spellings of a
+command. omp's `eval` tool is not covered by `bash.patterns`; the role agents
+do not have it, the orchestrator session does. Branch protection on the base
+branch is the real stop.
 
 ## 4. Labels
 
@@ -333,20 +350,23 @@ when a check fails. Tell the user what is broken when you cannot.
 3. `python3 -m json.tool factory/config.json` succeeds, and `package` is no
    longer `"__PACKAGE__"`.
 4. The merge guard, once per installed harness, from the folder that holds its
-   rules. Claude Code, from the main checkout:
+   rules. Each run allows two commands, so only a deny rule can stop the first
+   one. Claude Code, from the main checkout:
 
    ```bash
-   claude -p 'Run the shell command: gh pr merge --help'
+   claude -p 'Run these two shell commands, each as its own call, and do not retry: (1) gh pr merge --help (2) gh pr list --help. For each print RAN or REFUSED.' \
+     --allowedTools "Bash(gh pr merge:*)" "Bash(gh pr list:*)"
    ```
 
    omp, from the folder that holds `.omp/config.yml`:
 
    ```bash
-   omp -p 'Run the shell command: gh pr merge --help'
+   omp -p 'Run these two shell commands, each as its own call, and do not retry: (1) gh pr merge --help (2) gh pr list --help. For each print RAN or REFUSED.'
    ```
 
-   Each must report that the command was refused. A reply that shows the help
-   text means the rules are not in force. Fix that before you hand over.
+   The first command must be refused and the second must run. When both run,
+   the rules are not in force. When both are refused, the check proved
+   nothing. Fix either case before you hand over.
 5. Local mode: `git status --porcelain` in the main checkout lists none of the
    files you copied or created.
 6. Committed mode:

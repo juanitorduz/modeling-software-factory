@@ -19,6 +19,15 @@ SKILLS = {
     "reviewer-modeling": ["ponytail-review"],
     "reviewer-security": ["ponytail-review"],
 }
+# The Claude Code names; omp uses the same names in lower case. Intake has no shell.
+TOOLS = {
+    "intake": ["Read", "Grep", "Glob", "Write"],
+    "spec-writer": ["Read", "Grep", "Glob", "Bash", "Write"],
+    "builder": ["Read", "Grep", "Glob", "Bash", "Edit", "Write"],
+    "reviewer-code": ["Read", "Grep", "Glob", "Bash", "Write"],
+    "reviewer-modeling": ["Read", "Grep", "Glob", "Bash", "Write"],
+    "reviewer-security": ["Read", "Grep", "Glob", "Bash", "Write"],
+}
 STALE = [
     "factory/bin/route", "approver", "Port:", "SendMessage", ".worktrees", "gh issue comment",
     "--label factory", "gh pr create", "git push -u", "push, and", "opens the draft PR",
@@ -66,9 +75,12 @@ class PromptTests(unittest.TestCase):
                     self.assertIn("`factory/roles/%s.md`" % role, body)
                     self.assertLessEqual(set(meta), allowed)
                     self.assertEqual(meta["model"], "fable" if role == "intake" else "opus")
-                    want = SKILLS[role]
+                    want, tools = SKILLS[role], TOOLS[role]
                     if harness == ".claude":
                         want = [claude_skill(s) for s in want]
+                    else:
+                        tools = [t.lower() for t in tools]
+                    self.assertEqual([t.strip() for t in meta["tools"].split(",")], tools)
                     self.assertEqual(meta.get(skills_key, []), want)
                     if harness == ".omp":
                         self.assertEqual(meta.get("thinking-level"), "high")
