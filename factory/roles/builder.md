@@ -76,10 +76,11 @@ gate in check mode:
 
 It runs the protected path check, the repo's hooks on the files you changed,
 and pytest on the spec's test scope. It prints `GATE: PASS` or `GATE: FAIL` and
-the last 40 log lines. It can run for minutes, so start it with your harness's
-long-running option and a limit of `checks_timeout_seconds` (in
-`<main checkout>/factory/config.json`) plus 120: `timeout` on omp's `bash`,
-`run_in_background` on Claude Code's `Bash`. Then wait for it to finish.
+the last 40 log lines. It can run for minutes, so run it in the foreground, with
+the shell tool's `timeout` set to `checks_timeout_seconds` (in
+`<main checkout>/factory/config.json`) plus 120 seconds: milliseconds on Claude
+Code's `Bash`, seconds on omp's `bash`. Never start it in the background, and
+never wait for it with a process loop.
 
 Run it until it passes: the factory runs exactly this after you finish, and
 reviewers only start once it passes. When it fails because the tree is not

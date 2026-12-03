@@ -137,7 +137,9 @@ chmod +x factory/checks.sh
   when the project has no package to import. The gate refuses to run while the
   value is still `"__PACKAGE__"`.
 - `checks_timeout_seconds`: one deadline for the whole gate. Keep it at 3400
-  or less, because omp stops a shell call at 3600 seconds.
+  or less, because omp stops a shell call at 3600 seconds. The gate runs in the
+  foreground of one shell call, so step 3 sets Claude Code's ceiling from this
+  value. When you change one, change the other.
 - `labels`: keep the defaults unless the user wants other names.
 - `protected_paths`: keep the five entries. Do not add the project's tests.
   A feature can have a good reason to change an existing test, and a protected
@@ -195,15 +197,18 @@ checkout when a session starts in a subfolder or a worktree.
              "Bash(git push * <base_branch>)", "Bash(git push * <base_branch> *)",
              "Bash(git push *:<base_branch>)", "Bash(git push *:<base_branch> *)",
              "Bash(git push */<base_branch>)", "Bash(git push */<base_branch> *)"],
-    "additionalDirectories": ["~/Documents/worktrees"] } }
+    "additionalDirectories": ["~/Documents/worktrees"] },
+  "env": { "BASH_MAX_TIMEOUT_MS": "1320000" } }
 ```
 
-Use the value of `worktree_root` in `additionalDirectories`. When Claude Code
-has a GitHub MCP server (`claude mcp list`), also add its merge tool to `deny`,
-under the name Claude Code lists for it, for example
-`mcp__github__merge_pull_request`. When `git check-ignore -q
-.claude/settings.local.json` fails, append `/.claude/settings.local.json` to
-`.git/info/exclude`.
+Use the value of `worktree_root` in `additionalDirectories`. Set
+`BASH_MAX_TIMEOUT_MS` to `(checks_timeout_seconds + 120) * 1000`: Claude Code
+stops a foreground shell call after 10 minutes unless this ceiling is raised,
+and the gate runs in the foreground. When Claude Code has a GitHub MCP server
+(`claude mcp list`), also add its merge tool to `deny`, under the name Claude
+Code lists for it, for example `mcp__github__merge_pull_request`. When
+`git check-ignore -q .claude/settings.local.json` fails, append
+`/.claude/settings.local.json` to `.git/info/exclude`.
 
 **omp**, in `.omp/config.yml`. In committed mode write it in the install
 worktree, where it is tracked. In local mode write it in the main checkout.

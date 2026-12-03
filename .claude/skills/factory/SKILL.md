@@ -128,15 +128,16 @@ Never resume a builder. Spawn a fresh `builder` each round; it reads
 
 ## Running the gate
 
-The gate can run for minutes. Start it with the harness's long-running option
-and a limit of `checks_timeout_seconds` (in `config.json`) plus 120 seconds,
-then wait for it to finish:
+The gate can run for minutes. Run it in the foreground, with the shell tool's
+`timeout` set to `checks_timeout_seconds` (in `config.json`) plus 120 seconds:
 
-- **Claude Code**: `Bash` with `run_in_background`. You are notified when it
-  ends; read its output then.
-- **omp**: `bash` with `timeout` set to that limit.
+- **Claude Code**: `Bash` with `timeout` in milliseconds. The install raised
+  the ceiling for this (`BASH_MAX_TIMEOUT_MS` in `.claude/settings.local.json`).
+- **omp**: `bash` with `timeout` in seconds.
 
-Never stop a running gate to save time. Its last line is the verdict.
+Never start the gate in the background, and never wait for it with a process
+loop: a `pgrep -f` loop matches its own shell and never ends. Never stop a
+running gate to save time. Its last line is the verdict.
 
 ## Advancing a job
 

@@ -22,7 +22,7 @@ SKILLS = {
 STALE = [
     "factory/bin/route", "approver", "Port:", "SendMessage", ".worktrees", "gh issue comment",
     "--label factory", "gh pr create", "git push -u", "push, and", "opens the draft PR",
-    "agent-browser", "merge-checks", "reviewer-ux", "reviewer-ui",
+    "agent-browser", "merge-checks", "reviewer-ux", "reviewer-ui", "run_in_background",
 ]
 
 
