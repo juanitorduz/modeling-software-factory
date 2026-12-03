@@ -29,12 +29,18 @@ projects. What changed is listed under
 
 ## Install
 
-Clone this repository to `~/Documents/modeling-software-factory`. Then open
-Claude Code or omp in your project and paste:
+Clone this repository to a folder of your choice:
+
+```bash
+git clone https://github.com/juanitorduz/modeling-software-factory.git /path/to/modeling-software-factory
+```
+
+Then open Claude Code or omp in your project and paste, with the path of your
+clone:
 
 ```text
 Install the modeling software factory in this project. Follow INSTALL.md in
-~/Documents/modeling-software-factory.
+/path/to/modeling-software-factory.
 ```
 
 Your agent reads [`INSTALL.md`](INSTALL.md), checks the project, copies the
@@ -103,7 +109,8 @@ needs-human, but nothing is pushed and no pull request is opened.
 
 One session orchestrates every job, `concurrency` at a time (default 1). Each
 job gets its own branch and its own git worktree outside the repo, in
-`~/Documents/worktrees/<repo>-<job-id>`. All state lives in `factory/jobs/`, so
+`<worktree_root>/<repo>-<job-id>` (`worktree_root` in `factory/config.json`,
+default `~/worktrees`). All state lives in `factory/jobs/`, so
 when the session dies, `/factory run` picks every job back up. A job runs at
 most `max_rounds` rounds of build, gate and review (default 3).
 
@@ -266,9 +273,8 @@ for a docstring on every module, class and function. `ruff format` is not
 used. The environment needs Python 3.12 or later, and `.python-version` pins
 3.12. Its only dependencies are ruff, ty and pre-commit, in the dev group,
 because the factory's code uses only the standard library. CI runs the same
-hooks once, and the
-unit tests on Python 3.12 and 3.14, for every pull request and for pushes to
-`main`.
+hooks once, and the unit tests on Python 3.12 and 3.14, for every pull request
+and for pushes to `main`.
 
 ## License and attribution
 
