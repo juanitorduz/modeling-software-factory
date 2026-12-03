@@ -114,7 +114,7 @@ TRANSITIONS = {
 }
 ```
 
-`approve` and `merging` are gone. `merged` stays reachable from any unfinished stage, and only when GitHub reports the PR as merged.
+`approve` and `merging` are gone. `merged` stays reachable from any unfinished stage, and only when GitHub reports the PR as merged. `rejected` is reachable from any unfinished stage through `job reject`, so a job whose issue was closed mid-build can be dropped and its slot freed.
 
 | Move | What the script does |
 |---|---|
@@ -128,7 +128,7 @@ TRANSITIONS = {
 | `review → needs-human` | Requires `pr.md`. Writes `decision.md`: `READY` when every review passed, `ESCALATE` when CHANGES remain in the last round, then one line per reviewer with its verdict and the round. Pushes the branch to `push_remote`. Looks for an open PR with `gh pr list --head <branch>`; creates a draft PR when there is none, otherwise updates its body. Labels the issue `needs_human`. On `ESCALATE` it comments on the PR: "Draft, not ready: the <reviewer names> review still asks for changes." No local path appears in a comment. A `READY` PR gets no comment. Never marks the PR ready. |
 | `build → needs-human`, `gate → needs-human` | Blocked, or the gate failed in the last round. `decision.md` starts `ESCALATE`. No push. Labels the issue `needs_human` and posts the decision on the PR when an earlier round opened one, otherwise on the issue. |
 | `needs-human → build` (feedback) | When a PR exists, first `git pull --ff-only <push_remote> <branch>` in the worktree; refuse with a clear message when that fails. Only then write `feedback-<k>.md`. The rest as upstream, including the removal of the `needs_human` label. |
-| `needs-human → rejected`, `needs-info → rejected` | As upstream: posts the reason on the issue, removes the factory labels, closes the PR if there is one, deletes the remote branch, removes the worktree. |
+| `job reject`, from any unfinished stage | Posts the reason on the issue, removes the queue label and the stage's status label, closes the PR if there is one, deletes the remote branch, removes the worktree. |
 | any `→ merged` | Removes the `needs_human` label, deletes the remote branch (`check=False`), removes the worktree. |
 
 - PR title: the H1 of `spec.md`. PR body: `Closes #<n>`, or `Part of #<n>` when intake rescoped the issue, then `pr.md`.
@@ -137,7 +137,8 @@ TRANSITIONS = {
 - The complete set of `gh` calls in `job`: `api user`; `issue list`, `view`, `comment`, `edit`; `pr list`, `view`, `create --draft`, `edit`, `comment`, `close`.
 - New command `job answer <job>`: reads the operator's answer on stdin, posts it on the issue without the factory marker, because it is a person's reply, and moves a `needs-info` job to `intake`. It replaces the direct `gh issue comment` in upstream's `SKILL.md`.
 - Removed commands: `merge`, `agents`. Removed code: `cmd_merge`, `cmd_agents`, the `approve` and `merging` branches, and the `gh pr ready` call.
-- Worktree guard, at the top of `job` and `gate`: run `git rev-parse --path-format=absolute --git-common-dir` with `cwd=REPO` and take the parent of the output; that is the main checkout. When it differs from `REPO` and holds `factory/bin/job`, exit non-zero and print the main checkout's script path. An install worktree still works before its PR is merged, because the main checkout has no factory yet.
+- Worktree guard, at the top of `job` and `gate`: run `git rev-parse --path-format=absolute --git-common-dir` with `cwd=REPO` and take the parent of the output; that is the main checkout. When it differs from `REPO` and holds a `factory/` folder, exit with code 2 and print the main checkout's script path. The folder is the test because `factory/jobs/` is ignored and stays on disk when the main checkout sits on a branch from before the install. An install worktree still works before its PR is merged, because the main checkout has no `factory/` at all.
+- In every move, the calls that are safe to repeat (labels, push, PR create, edit or close) run before any comment, so a failed call never leaves a duplicate comment on the next try. Before the push, `job` refuses a branch that does not start with `factory/`.
 
 ### Prompt header (every agent prompt starts with it)
 
@@ -236,10 +237,12 @@ Claude Code, merged into `.claude/settings.local.json` of the main checkout, in 
 
 ```json
 { "permissions": {
-    "deny": ["Bash(gh pr merge*)", "Bash(gh api *merge*)",
-             "Bash(git push * <base_branch>)", "Bash(git push * <base_branch> *)",
-             "Bash(git push *:<base_branch>)", "Bash(git push *:<base_branch> *)",
-             "Bash(git push */<base_branch>)", "Bash(git push */<base_branch> *)"],
+    "deny": ["Bash(gh pr merge*)", "Bash(gh * pr merge*)", "Bash(gh api *merge*)",
+             "Bash(git *push * <base_branch>)", "Bash(git *push * <base_branch> *)",
+             "Bash(git *push *:<base_branch>)", "Bash(git *push *:<base_branch> *)",
+             "Bash(git *push */<base_branch>)", "Bash(git *push */<base_branch> *)",
+             "Bash(git *push * +<base_branch>*)"],
+    "ask": ["Bash(gh pr ready*)", "Bash(gh * pr ready*)"],
     "additionalDirectories": ["~/Documents/worktrees"] },
   "env": { "BASH_MAX_TIMEOUT_MS": "1320000" } }
 ```
@@ -250,13 +253,17 @@ omp, in `.omp/config.yml` (tracked in committed mode, ignored in local mode). om
 bash:
   patterns:
     - { match: "gh pr merge*", approval: deny }
+    - { match: "gh * pr merge*", approval: deny }
     - { match: "gh api *merge*", approval: deny }
-    - { match: "git push * <base_branch>", approval: deny }
-    - { match: "git push *:<base_branch>", approval: deny }
-    - { match: "git push */<base_branch>", approval: deny }
-    - { match: "git push * <base_branch> *", approval: deny }
-    - { match: "git push *:<base_branch> *", approval: deny }
-    - { match: "git push */<base_branch> *", approval: deny }
+    - { match: "git *push * <base_branch>", approval: deny }
+    - { match: "git *push * <base_branch> *", approval: deny }
+    - { match: "git *push *:<base_branch>", approval: deny }
+    - { match: "git *push *:<base_branch> *", approval: deny }
+    - { match: "git *push */<base_branch>", approval: deny }
+    - { match: "git *push */<base_branch> *", approval: deny }
+    - { match: "git *push * +<base_branch>*", approval: deny }
+    - { match: "gh pr ready*", approval: prompt }
+    - { match: "gh * pr ready*", approval: prompt }
 tools:
   approval:
     mcp__github_github_merge_pull_request: deny
@@ -264,9 +271,14 @@ tools:
     mcp__github_github_create_or_update_file: prompt
     mcp__github_github_delete_file: prompt
     mcp__github_github_update_pull_request: prompt
+    mcp__github_github_create_pull_request: prompt
+    mcp__github_github_add_issue_comment: prompt
+    mcp__github_github_issue_write: prompt
 ```
 
 omp adds MCP tools on top of a wrapper's `tools:` list, so under omp a role agent has the GitHub MCP tools. `prompt` is refused inside a subagent and asks you in your own session. In Claude Code a wrapper's `tools:` list already keeps MCP tools away from the role agents; the install also denies the GitHub MCP merge tool there, under the name that harness lists for it. These rules apply to every session in the repo, yours included. The script's own pushes are subprocesses of `factory/bin/job`, so they still work. `# shortcut: pattern rules are not a sandbox; branch protection on the base branch is the real stop.`
+
+The patterns were tried in both harnesses: they stop the plain form, `git -C <dir> push`, a `+` refspec, `HEAD:<base>` and trailing arguments, and they let a push of another branch through. The `ask` and `prompt` rules mean an agent cannot mark a PR ready or write to GitHub through MCP on its own, and you still can. omp's `eval` tool is not covered by `bash.patterns`; the role agents do not have it, the orchestrator session does.
 
 ## Review Focus
 
@@ -425,7 +437,7 @@ Changes per role. Everything else stays as upstream wrote it.
 
 No scratch repo is created (decision 17), so nothing here writes to GitHub except the last step.
 
-- [ ] Merge guard: in a temp git repo that holds the permission rules from Contracts, `claude -p 'Run the shell command: gh pr merge --help'` and `omp -p 'Run the shell command: gh pr merge --help'` each report that the command was refused.
+- [ ] Merge guard: in a temp git repo that holds the permission rules from INSTALL, run the two-command check of INSTALL step 6 in each harness. `gh pr merge --help` is refused and `gh pr list --help` runs. With the rules removed, both run.
 - [ ] Slow gate: in a temp git repo with a hand-made job folder and a `sleep` in `checks.sh`, run `factory/bin/gate <job-id>` through each harness's shell tool in the foreground with the timeout from Contracts. It ends `GATE: PASS`, and no sleep process is left behind. In Claude Code the sleep is longer than 10 minutes, to prove the raised ceiling.
 - [ ] Dashboard: serve `factory/` with `python3 -m http.server` next to a hand-made `jobs/` folder with two reviewers. The job card shows both reviewer chips with their verdicts.
 - [ ] Local mode: in a temp clone, copy the INSTALL step 1 files and write the step 5 exclude lines. `git status --porcelain` prints nothing.
@@ -463,12 +475,12 @@ Not objected to, so kept:
 
 Calls made inside those answers, each cheap to flip:
 
-9. Only an `ESCALATE` posts a comment on the PR. It names the reviewers that still ask for changes and no local path. A `READY` draft PR gets no comment.
+9. Only an `ESCALATE` posts a comment on the PR. It names the reviewers that still ask for changes and no local path. A `READY` draft PR gets no comment, with one exception: a PR that was marked not ready and later passes every review gets "All reviews pass now."
 10. The Claude Code deny rules are local in both modes, because that is the file Claude Code reads from any subfolder or worktree. The omp rules are tracked in committed mode.
 11. `factory/jobs/` stays untracked in both modes: job state is local to the machine.
 12. A consequence of answer 1: a committed install in a public repo publishes the role prompts and the scripts, although the template repo stays private.
 13. In a repo with no PR template the PR body has three plain headings. The `pr` skill's "Merge Danger" and "Blast Radius" headings are not used.
-14. Under omp, four GitHub MCP write tools ask before they run in that repo, your own sessions included.
+14. Under omp, seven GitHub MCP write tools ask before they run in that repo. In both harnesses `gh pr ready` asks too. This covers your own sessions.
 
 Answered by Juan after the third review:
 
