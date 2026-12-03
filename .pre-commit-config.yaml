@@ -1,0 +1,33 @@
+# Install the git hook once per clone: uv run pre-commit install
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: no-commit-to-branch
+        args: [--branch, main]
+      - id: check-merge-conflict
+      - id: check-yaml
+      - id: check-toml
+      - id: check-json
+      - id: check-added-large-files
+      # Both LICENSE files are byte-for-byte copies of upstream's and must stay so.
+      - id: trailing-whitespace
+        exclude: ^(LICENSE|factory/LICENSE)$
+      - id: end-of-file-fixer
+        exclude: ^(LICENSE|factory/LICENSE)$
+  - repo: local
+    hooks:
+      # The two scripts have no .py suffix, so these check the whole project
+      # and take no file names. Both run from the uv environment, like CI.
+      - id: ruff
+        name: ruff check
+        entry: uv run ruff check
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: ty
+        name: ty check
+        entry: uv run ty check factory/bin/job factory/bin/gate tests
+        language: system
+        pass_filenames: false
+        always_run: true

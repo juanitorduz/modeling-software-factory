@@ -223,8 +223,9 @@ factory/dashboard.html            the board
 factory/LICENSE                   the GPLv3 text that travels with the copied files
 factory/README.md                 a notice that names the paths the license covers
 tests/                            unit tests for the scripts and prompts, template only
-pyproject.toml  uv.lock           the uv environment for the tests, ruff and ty; template only
-.github/workflows/ci.yml          lint, type check and unit tests on pull requests; template only
+pyproject.toml  uv.lock           the uv environment for the tests, ruff, ty and pre-commit; template only
+.pre-commit-config.yaml           the template's own hooks: ruff, ty and file hygiene; template only
+.github/workflows/ci.yml          the hooks and the unit tests on pull requests; template only
 INSTALL.md                        instructions for the installing agent
 ```
 
@@ -251,18 +252,19 @@ reviewers on Opus at high effort.
 ## Development
 
 ```bash
-uv run ruff check
-uv run ty check factory/bin/job factory/bin/gate tests
+uv run pre-commit install          # once per clone
+uv run pre-commit run --all-files
 uv run python -m unittest discover tests
 ```
 
-These lint, type-check and run the unit tests of the two scripts and the
-prompts. ruff's ANN rules make a missing type hint a lint error. `ruff format`
-is not used. The environment needs Python 3.12 or later, and
-`.python-version` pins 3.12. Its only dependencies are ruff and ty, in the dev
-group, because the scripts use only the standard library. CI runs the lint and
-type checks once, and the unit tests on Python 3.12 and 3.14, for every pull
-request and for pushes to `main`.
+The hooks run `ruff check`, `ty check factory/bin/job factory/bin/gate tests`
+and a few file checks, and they refuse a commit on `main`. ruff's ANN rules
+make a missing type hint a lint error. `ruff format` is not used. The
+environment needs Python 3.12 or later, and `.python-version` pins 3.12. Its
+only dependencies are ruff, ty and pre-commit, in the dev group, because the
+scripts use only the standard library. CI runs the same hooks once, and the
+unit tests on Python 3.12 and 3.14, for every pull request and for pushes to
+`main`.
 
 ## License and attribution
 
