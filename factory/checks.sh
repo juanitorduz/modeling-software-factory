@@ -6,8 +6,9 @@
 # worktree as the working directory. It sets FACTORY_BASE to the base ref, for
 # example origin/main. Keep the script non-interactive.
 #
-# No test command lives here. The gate runs pytest itself, on the test scope
-# in the job's spec. Hooks may rewrite files; the gate then fails and names them.
+# No test runs here. The gate runs the project's test command itself, on the
+# test scope in the job's spec. Hooks may rewrite files; the gate then fails
+# and names them.
 #
 # INSTALL.md replaces the two commands below with this repo's own sync command
 # and hook runner (pre-commit or prek).

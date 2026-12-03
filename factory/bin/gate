@@ -11,11 +11,15 @@ except that step 6 always runs.
 
 1. Protected paths: fail when the branch adds, changes or deletes a file that
    matches `protected_paths` (fnmatch patterns, where `*` also matches `/`).
-2. Test scope: read the fenced block under `## Test scope` in spec.md.
+2. Test scope: read the fenced block under `## Test scope` in spec.md. A line
+   holds files and the flags in `scope_flags`, each with one value. `none:` is
+   refused when the branch changes a file that matches `code_patterns`.
 3. The main checkout's factory/checks.sh, with FACTORY_BASE set to the base ref.
    A branch can't change the checks it is judged by.
-4. Import check, unless `package` is null: the package must import from the worktree.
-5. One `<python> -m pytest <tokens>` per scope line. Any non-zero exit fails.
+4. Import check, for Python projects, unless `package` is null: `python` must
+   import the package from the worktree.
+5. `test_command` once per scope line, with the line's tokens appended. Any
+   non-zero exit fails.
 6. Fail when the tree is dirty, and name the files. They stay in place.
 
 The gate never runs a full test suite.
@@ -82,8 +86,16 @@ def git(worktree, *args):
     return res.stdout
 
 
+def matches(path, patterns):
+    """fnmatch where `*` also matches `/`, in lower case on both sides.
+
+    On a disk that ignores case, .Claude/ is .claude/.
+    """
+    return any(fnmatch.fnmatchcase(path.lower(), pattern.lower()) for pattern in patterns)
+
+
 def read_scope(spec, worktree, changed):
-    """The pytest invocations the spec asks for, as (line, tokens) pairs."""
+    """The test runs the spec asks for, as (line, tokens) pairs."""
     lines, inside = None, False
     for raw in spec.read_text().splitlines() if spec.exists() else []:
         line = raw.strip()
@@ -104,12 +116,14 @@ def read_scope(spec, worktree, changed):
     if not lines:
         raise ScopeError("the `## Test scope` section has no lines in a fenced block")
     if lines[0].startswith("none:"):
-        py = [path for _, path in changed if path.endswith(".py")]
-        if py:
-            raise ScopeError(f"`none:` is not allowed, the branch changes {', '.join(py)}")
+        code = [path for _, path in changed if matches(path, CONFIG["code_patterns"])]
+        if code:
+            raise ScopeError(f"`none:` is not allowed, the branch changes {', '.join(code)}")
         if len(lines) > 1:
             raise ScopeError("`none:` must be the only line")
         return []
+    flags = CONFIG["scope_flags"]
+    allowed = "files" + (" and the flags " + ", ".join(flags) if flags else "")
     root = os.path.realpath(worktree)
     scope = []
     for line in lines:
@@ -120,16 +134,16 @@ def read_scope(spec, worktree, changed):
         files, i = 0, 0
         while i < len(tokens):
             token = tokens[i]
-            if token in ("-k", "-m"):
+            if token in flags:
                 if i + 1 == len(tokens):
                     raise ScopeError(f"`{token}` has no value in `{line}`")
                 i += 2
                 continue
             path = os.path.realpath(os.path.join(root, token.split("::", 1)[0]))
-            if (token.startswith("-") or not path.endswith(".py") or not os.path.isfile(path)
+            if (token.startswith("-") or not os.path.isfile(path)
                     or not path.startswith(root + os.sep)):
-                raise ScopeError(f"`{token}` in `{line}` is not an existing .py file in the "
-                                 "worktree; only files, -k and -m are allowed")
+                raise ScopeError(f"`{token}` in `{line}` is not an existing file in the "
+                                 f"worktree; a line may hold only {allowed}")
             files += 1
             i += 1
         if not files:
@@ -153,7 +167,7 @@ def run(cmd, worktree, deadline, log, env=None):
         except subprocess.TimeoutExpired:
             code = None
         finally:
-            # shortcut: SIGKILL cannot be handled; a killed gate can leave pytest running.
+            # shortcut: SIGKILL cannot be handled; a killed gate can leave the tests running.
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
@@ -177,7 +191,7 @@ def gate(job_id, check):
             "name of this project's package, or to null when there is none.")
     round_dir = job_dir / f"round-{job['round']}"
     base = f"{CONFIG['base_remote']}/{CONFIG['base_branch']}"
-    python = shlex.split(CONFIG["python"])
+    test_command = shlex.split(CONFIG["test_command"])
     timeout = CONFIG["checks_timeout_seconds"]
     start = time.monotonic()
     deadline = start + timeout
@@ -200,10 +214,8 @@ def gate(job_id, check):
         elif code != 0:
             problems.append(f"{name} failed with exit {code}")
 
-    # Lower case on both sides: on a disk that ignores case, .Claude/ is .claude/.
     protected = [f"{status} {path}" for status, path in changed
-                 if any(fnmatch.fnmatchcase(path.lower(), pattern.lower())
-                        for pattern in CONFIG["protected_paths"])]
+                 if matches(path, CONFIG["protected_paths"])]
     if protected:
         problems.append("protected paths changed: " + ", ".join(protected))
     scope = []
@@ -214,9 +226,12 @@ def gate(job_id, check):
             problems.append(f"test scope: {e}")
     step("checks.sh", ["bash", str(CHECKS)], {**os.environ, "FACTORY_BASE": base})
     if CONFIG["package"] is not None:
-        step("import check", [*python, "-c", IMPORT_CHECK, CONFIG["package"]])
+        # No bytecode: the import must not leave __pycache__ for the dirty-tree step to find.
+        step("import check",
+             [*shlex.split(CONFIG["python"]), "-c", IMPORT_CHECK, CONFIG["package"]],
+             {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
     for line, tokens in scope:
-        step(f"pytest {line}", [*python, "-m", "pytest", *tokens])
+        step("test command on " + line, [*test_command, *tokens])
     dirty = [line[3:] for line in git(worktree, "status", "--porcelain").splitlines()]
     if dirty:
         problems.append("uncommitted files after the checks, commit or remove them: "
@@ -255,8 +270,8 @@ def gate(job_id, check):
         "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"
         "## Problems\n" + ("\n".join(f"- {p}" for p in problems) if problems else "None.") + "\n\n"
         "## Test scope\n"
-        + ("\n".join(f"- `{line}`: {outcome('pytest ' + line)}" for line, _ in scope)
-           if scope else "No pytest run.")
+        + ("\n".join(f"- `{line}`: {outcome('test command on ' + line)}" for line, _ in scope)
+           if scope else "No tests run.")
         + f"\n\n## Log\nLast {TAIL} lines of checks.log:\n\n```\n{tail}\n```\n"
     )
     print(headline)

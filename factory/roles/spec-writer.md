@@ -69,16 +69,23 @@ The human who reads the PR decides when one of these is a product decision.
 ## Test scope
 
 The gate reads the fenced block under `## Test scope` and runs nothing else
-from the test suite. Get it exactly right:
+from the test suite. Before you write it, read `test_command`, `scope_flags`
+and `code_patterns` in `<main checkout>/factory/config.json`. Get it exactly
+right:
 
-- Each line is one pytest run: one or more test files, each a path to a `.py`
-  file under the worktree, optionally with `::node`. A line may add `-k` or
-  `-m` with its value. Nothing else is allowed: no directory, no other option,
-  no line with only `-k`.
+- Each line is one test invocation. The gate appends the line to the
+  project's `test_command` and runs it. The two lines in the template above
+  are the pytest form.
+- A line names one or more test files, each a path to a file under the
+  worktree, optionally with `::node`. It may add a flag listed in
+  `scope_flags`, each with one value. Nothing else is allowed: no directory,
+  no other option, no line with only a flag.
 - Name the files that test the behaviour this job changes, including test
   files the builder will create. Keep it to what runs in minutes.
-- When the job changes no `.py` file, write one line that starts with `none:`
-  and gives the reason, for example `none: docs only`.
+- When the job changes no file that matches `code_patterns`, write one line
+  that starts with `none:` and gives the reason, for example
+  `none: docs only`. The gate refuses `none:` when the branch changes a file
+  that matches.
 
 ## Rules
 

@@ -112,7 +112,8 @@ chmod +x factory/bin/job factory/bin/gate
 
 Copy both sets of agent files even when only one harness is installed. Do not
 edit any of these files. What is specific to the project goes into the three
-files of step 2. Do not copy the root `README.md`, `INSTALL.md`, `LICENSE` or
+files of step 2. Do not copy the root `README.md`, `INSTALL.md`, `LICENSE`,
+`pyproject.toml`, `uv.lock`, `.python-version`, `.gitignore`, `.github/` or
 `tests/`. They belong to the template, not to the user's project.
 
 ## 2. Create and fill the project files
@@ -129,13 +130,25 @@ chmod +x factory/checks.sh
 - `base_remote`, `base_branch`, `push_remote`: what you decided in step 0.
 - `worktree_root`: `~/Documents/worktrees` unless the user chose another
   folder. Each job gets the worktree `<worktree_root>/<repo>-<job-id>`.
-- `python`: the interpreter command the gate uses for the import check and for
-  pytest, for example `uv run python`. Use the command the project's own docs
-  use to run tests.
-- `package`: the import name of the project's package. The gate checks that
-  this import resolves to a file inside the job's worktree. Set it to `null`
-  when the project has no package to import. The gate refuses to run while the
-  value is still `"__PACKAGE__"`.
+- `test_command`: the command that runs tests. The gate runs it once per scope
+  line of the job's spec, with the line's tokens appended. The default is
+  `uv run python -m pytest`. Use the command the project's own docs use to run
+  tests.
+- `scope_flags`: the options a scope line may use besides test files, each
+  with one value. The default is `["-k", "-m"]`. An empty list means files
+  only.
+- `code_patterns`: fnmatch patterns for the files that count as code. A spec
+  may say `none:` for its test scope only when the branch changes no file that
+  matches. The default is `["*.py"]`.
+- `python` and `package`: only for the import check, which is for Python
+  projects. `python` is the interpreter command, for example `uv run python`.
+  `package` is the import name of the project's package. The gate checks that
+  this import resolves to a file inside the job's worktree. `package: null`
+  skips the check. The gate refuses to run while the value is still
+  `"__PACKAGE__"`.
+- A project that is not Python: set `test_command` to its runner,
+  `scope_flags` to that runner's filter options or `[]`, `code_patterns` to
+  its source files, and `package` to `null`.
 - `checks_timeout_seconds`: one deadline for the whole gate. Keep it at 3400
   or less, because omp stops a shell call at 3600 seconds. The gate runs in the
   foreground of one shell call, so step 3 sets Claude Code's ceiling from this
@@ -164,7 +177,7 @@ config, run its lint command on the files that
 first line that requires `FACTORY_BASE`, and keep `set -euo pipefail`. The gate
 runs the script with a job's worktree as the working directory. It must not
 prompt, and it must exit non-zero on any failure. Put no test command here: the
-gate runs pytest itself, on the test scope in the job's spec. Hooks that
+gate runs `test_command` itself, on the test scope in the job's spec. Hooks that
 rewrite files are fine. The gate fails when they leave the tree dirty and
 names the files for the builder.
 
@@ -394,8 +407,9 @@ Tell the user, in a few lines:
   request and waits with the needs-human label. The factory never merges. The
   user marks a pull request ready and merges it on GitHub, or gives feedback
   with `/factory <anything>`.
-- The rules from step 3 apply to every session in this repo. Under omp, four
-  GitHub MCP write tools now ask before they run.
+- The rules from step 3 apply to every session in this repo. Under omp, seven
+  GitHub MCP write tools now ask before they run, and so does `gh pr ready` in
+  both harnesses.
 - Intake runs on Fable, once per issue. Depending on the plan, Fable can bill
   to usage credits and not to the plan's included usage.
 - Local mode: never build a release from this checkout. Build tools such as

@@ -19,7 +19,7 @@ RECORDER = """\
 import json, os, sys
 with open(os.environ["RECORD_LOG"], "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
-sys.exit(int(os.environ.get("RECORD_EXIT", "0")) if sys.argv[1:3] == ["-m", "pytest"] else 0)
+sys.exit(int(os.environ.get("RECORD_EXIT", "0")))
 """
 
 CHECKS_OK = ': "${FACTORY_BASE:?}"\necho "checks ran, base=$FACTORY_BASE"\n'
@@ -37,6 +37,7 @@ BASE_FILES = {
     "pkg/__init__.py": "",
     "pkg/a.py": "A = 1\n",
     "tests/test_a.py": "",
+    "tests/test_a.R": "",
     "tests/mmm/test_budget_optimizer.py": "",
     "test/test_distributions.py": "",
     "docs/ci.yml": "on: push\n",
@@ -112,8 +113,11 @@ class GateTest(unittest.TestCase):
         cfg = {
             "base_remote": "origin",
             "base_branch": "main",
-            "python": "%s %s" % (shlex.quote(sys.executable),
-                                 shlex.quote(str(self.tmp / "recorder.py"))),
+            "test_command": "%s %s" % (shlex.quote(sys.executable),
+                                       shlex.quote(str(self.tmp / "recorder.py"))),
+            "scope_flags": ["-k", "-m"],
+            "code_patterns": ["*.py"],
+            "python": shlex.quote(sys.executable),
             "package": "pkg",
             "checks_timeout_seconds": 30,
             "protected_paths": ["factory/*", ".claude/*", ".omp/*", ".github/*",
@@ -135,11 +139,11 @@ class GateTest(unittest.TestCase):
         return subprocess.run(self.gate_cmd(*args), env={**self.env, **env}, cwd=str(self.tmp),
                               capture_output=True, text=True, timeout=30)
 
-    def pytest_calls(self):
+    def command_calls(self):
+        """The arguments of every run of the test command."""
         if not self.record.exists():
             return []
-        calls = [json.loads(line) for line in self.record.read_text().splitlines()]
-        return [c[2:] for c in calls if c[:2] == ["-m", "pytest"]]
+        return [json.loads(line) for line in self.record.read_text().splitlines()]
 
     def assert_verdict(self, res, verdict):
         self.assertNotIn("Traceback", res.stdout + res.stderr)
@@ -179,7 +183,7 @@ class GateTest(unittest.TestCase):
                 self.spec(text)
                 res = self.run_gate()
                 self.assert_verdict(res, "FAIL")
-                self.assertEqual(self.pytest_calls(), [])
+                self.assertEqual(self.command_calls(), [])
 
         # Git quotes a name with a non-ASCII letter unless asked for raw names.
         self.reset()
@@ -188,14 +192,14 @@ class GateTest(unittest.TestCase):
         res = self.run_gate()
         self.assert_verdict(res, "FAIL")
         self.assertIn("none:", res.stdout)
-        self.assertEqual(self.pytest_calls(), [])
+        self.assertEqual(self.command_calls(), [])
 
     def test_scope_runs_exactly_the_lines(self):
         self.commit({"pkg/a.py": "A = 2\n"})
         self.spec(SCOPE_EXAMPLE)
         res = self.run_gate()
         self.assert_verdict(res, "PASS")
-        self.assertEqual(self.pytest_calls(), [
+        self.assertEqual(self.command_calls(), [
             ["tests/mmm/test_budget_optimizer.py"],
             ["test/test_distributions.py", "-k", "Gompertz or Weibull"],
         ])
@@ -211,20 +215,27 @@ class GateTest(unittest.TestCase):
         self.spec(scope("none: docs only, doesn't touch code"))
         res = self.run_gate()
         self.assert_verdict(res, "PASS")
-        self.assertEqual(self.pytest_calls(), [])
+        self.assertEqual(self.command_calls(), [])
 
         self.reset()
         self.commit({"pkg/a.py": "A = 2\n"})
         self.spec(scope("tests/test_a.py -m slow"))
         res = self.run_gate()
         self.assert_verdict(res, "PASS")
-        self.assertEqual(self.pytest_calls(), [["tests/test_a.py", "-m", "slow"]])
+        self.assertEqual(self.command_calls(), [["tests/test_a.py", "-m", "slow"]])
+
+        # A file of any type is passed on unchanged.
+        self.record.unlink()
+        self.spec(scope("tests/test_a.R"))
+        res = self.run_gate()
+        self.assert_verdict(res, "PASS")
+        self.assertEqual(self.command_calls(), [["tests/test_a.R"]])
 
     def test_pytest_exit_5_fails(self):
         self.commit({"pkg/a.py": "A = 2\n"})
         res = self.run_gate(RECORD_EXIT="5")
         self.assert_verdict(res, "FAIL")
-        self.assertEqual(self.pytest_calls(), [["tests/test_a.py"]])
+        self.assertEqual(self.command_calls(), [["tests/test_a.py"]])
         checks_md = (self.job_dir / "round-1" / "checks.md").read_text()
         self.assertTrue(checks_md.startswith("GATE: FAIL\n"))
         self.assertIn("- `tests/test_a.py`: exit 5", checks_md)
@@ -263,7 +274,7 @@ class GateTest(unittest.TestCase):
                 self.assert_verdict(res, "FAIL")
                 self.assertIn("protected paths changed", res.stdout)
                 self.assertIn(path, unicodedata.normalize("NFC", res.stdout))
-                self.assertEqual(self.pytest_calls(), [])
+                self.assertEqual(self.command_calls(), [])
 
     def test_dirty_tree_fails_and_names_file(self):
         self.commit({"pkg/a.py": "A = 2\n"})
@@ -277,13 +288,13 @@ class GateTest(unittest.TestCase):
     def test_import_from_elsewhere_fails(self):
         self.commit({"pkg/a.py": "A = 2\n"})
         # json imports from the standard library, outside the worktree.
-        self.config(python=shlex.quote(sys.executable), package="json")
+        self.config(package="json")
         res = self.run_gate()
         self.assert_verdict(res, "FAIL")
         self.assertIn("import check", res.stdout)
         log = (self.job_dir / "round-1" / "checks.log").read_text()
         self.assertIn("not from the worktree", log)
-        self.assertNotIn("-m pytest", log)
+        self.assertEqual(self.command_calls(), [])
 
         self.config(package="__PACKAGE__")
         res = self.run_gate()
@@ -332,7 +343,7 @@ class GateTest(unittest.TestCase):
         res = self.run_gate("--check")
         self.assert_verdict(res, "PASS")
         self.assertIn("checks ran, base=origin/main", res.stdout)
-        self.assertEqual(self.pytest_calls(), [["tests/test_a.py"]])
+        self.assertEqual(self.command_calls(), [["tests/test_a.py"]])
         self.assertEqual(self.snapshot(), before)
 
         res = self.run_gate("--check", RECORD_EXIT="1")
@@ -375,19 +386,52 @@ class GateTest(unittest.TestCase):
         self.assertNotIn("from the worktree copy", log)
 
     def test_null_package_skips_the_import_check(self):
-        def import_checks():
-            calls = [json.loads(line) for line in self.record.read_text().splitlines()]
-            return [c for c in calls if c[0] == "-c"]
-
         self.commit({"pkg/a.py": "A = 2\n"})
-        self.assert_verdict(self.run_gate(), "PASS")
-        self.assertEqual([c[2:] for c in import_checks()], [["pkg"]])
+        # `false` as the interpreter: the gate passes only when it never starts it.
+        self.config(python="false")
+        res = self.run_gate()
+        self.assert_verdict(res, "FAIL")
+        self.assertIn("import check", res.stdout)
+        self.assertEqual(self.command_calls(), [])
 
-        self.record.unlink()
-        self.config(package=None)
+        self.config(python="false", package=None)
         self.assert_verdict(self.run_gate(), "PASS")
-        self.assertEqual(import_checks(), [])
-        self.assertEqual(self.pytest_calls(), [["tests/test_a.py"]])
+        self.assertEqual(self.command_calls(), [["tests/test_a.py"]])
+
+    def test_code_patterns_decide_none(self):
+        self.config(code_patterns=["*.R"])
+        self.spec(scope("none: no code changed"))
+        self.commit({"pkg/a.R": "a <- 1\n"})
+        res = self.run_gate()
+        self.assert_verdict(res, "FAIL")
+        self.assertIn("pkg/a.R", res.stdout)
+        self.assertEqual(self.command_calls(), [])
+
+        self.reset()
+        self.commit({"pkg/a.py": "A = 2\n"})
+        res = self.run_gate()
+        self.assert_verdict(res, "PASS")
+        self.assertEqual(self.command_calls(), [])
+
+    def test_scope_flags_come_from_config(self):
+        self.commit({"pkg/a.py": "A = 2\n"})
+        cases = [  # scope_flags, scope line, the tokens the test command gets or None for a FAIL
+            (["-k"], "tests/test_a.py -m slow", None),
+            (["-k"], "tests/test_a.py -k x", ["tests/test_a.py", "-k", "x"]),
+            ([], "tests/test_a.py -k x", None),
+            ([], "tests/test_a.py", ["tests/test_a.py"]),
+            (["--grep"], 'tests/test_a.R --grep "a b"', ["tests/test_a.R", "--grep", "a b"]),
+            (["--grep"], "tests/test_a.R --grep", None),
+        ]
+        for flags, line, tokens in cases:
+            with self.subTest(flags=flags, line=line):
+                if self.record.exists():
+                    self.record.unlink()
+                self.config(scope_flags=flags)
+                self.spec(scope(line))
+                res = self.run_gate()
+                self.assert_verdict(res, "PASS" if tokens else "FAIL")
+                self.assertEqual(self.command_calls(), [tokens] if tokens else [])
 
     def test_bad_job_exits_2_without_traceback(self):
         def assert_refused(res):

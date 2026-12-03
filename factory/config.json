@@ -10,6 +10,9 @@
     "needs_info": "factory:needs-info",
     "needs_human": "factory:needs-human"
   },
+  "test_command": "uv run python -m pytest",
+  "scope_flags": ["-k", "-m"],
+  "code_patterns": ["*.py"],
   "python": "uv run python",
   "package": "__PACKAGE__",
   "checks_timeout_seconds": 1200,

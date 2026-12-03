@@ -75,8 +75,9 @@ gate in check mode:
 ```
 
 It runs the protected path check, the repo's hooks on the files you changed,
-and pytest on the spec's test scope. It prints `GATE: PASS` or `GATE: FAIL` and
-the last 40 log lines. It can run for minutes, so run it in the foreground, with
+and the project's test command on the spec's test scope. It prints
+`GATE: PASS` or `GATE: FAIL` and the last 40 log lines. It can run for
+minutes, so run it in the foreground, with
 the shell tool's `timeout` set to `checks_timeout_seconds` (in
 `<main checkout>/factory/config.json`) plus 120 seconds: milliseconds on Claude
 Code's `Bash`, seconds on omp's `bash`. Never start it in the background, and
@@ -90,8 +91,9 @@ run it again.
 Then verify every acceptance criterion and record the evidence in build.md: the
 command you ran and its result.
 
-- Never run the full test suite. Run the files in the spec's test scope, and
-  single tests while you work.
+- Never run the full test suite. Run the lines of the spec's test scope with
+  the project's test command (`test_command` in
+  `<main checkout>/factory/config.json`), and single tests while you work.
 - Never run a command that rewrites files across the repo, such as a lint
   `--fix` over everything.
 

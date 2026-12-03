@@ -20,7 +20,7 @@ How to commit so the repo's git hooks find their tools. For example,
 ## Commands
 
 - Lint the changed files: `<command>`
-- Run one test file: `<command> tests/test_example.py`
+- Run one test file: `<test command> <path to the test file>`
 - Build the docs or run one notebook, when the project has them: `<command>`
 
 ## Modeling hot spots
