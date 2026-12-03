@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  pre-commit:
+    name: pre-commit (ruff, ty, file checks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # setup-uv publishes no floating major tag after v7, so the full version is pinned.
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv run pre-commit run --all-files --show-diff-on-failure
+        env:
+          # A push to main checks out main, where this hook always fails.
+          SKIP: no-commit-to-branch
+
+  test:
+    name: unit tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.12 is the oldest Python the scripts support; 3.14 stands for a current one.
+        python: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv run --python ${{ matrix.python }} python -m unittest discover tests -v
