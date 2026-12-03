@@ -4,7 +4,7 @@
   "base_remote": "origin",
   "base_branch": "main",
   "push_remote": "origin",
-  "worktree_root": "~/Documents/worktrees",
+  "worktree_root": "~/worktrees",
   "labels": {
     "queue": "factory",
     "needs_info": "factory:needs-info",

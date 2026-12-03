@@ -4,14 +4,14 @@ You are a coding agent installing this factory into the user's project. Copy
 what is generic, fill in what is specific to the repo, verify it, and report.
 Start in the project's main checkout.
 
-The source is a local clone of this repository. The default place is
-`~/Documents/modeling-software-factory`. When it is missing, clone it first:
+The source is a local clone of this repository. Ask the user for its path when
+they have not given it. When they have no clone, clone it to a folder of their
+choice:
 
 ```bash
-gh repo clone juanitorduz/modeling-software-factory ~/Documents/modeling-software-factory
+git clone https://github.com/juanitorduz/modeling-software-factory.git <path>
 ```
 
-The repository is private, so read the files from the clone, not from a URL.
 Below, `$SRC` is the clone.
 
 ## 0. Check the project
@@ -67,7 +67,7 @@ Where you work depends on the mode:
     <worktree_root>/<repo>-factory-install <base_remote>/<base_branch>
   ```
 
-  `<worktree_root>` is `~/Documents/worktrees` unless the user wants another
+  `<worktree_root>` is `~/worktrees` unless the user wants another
   folder. `<repo>` is the folder name of the main checkout. Steps 1, 2 and 5
   happen in that worktree.
 - Local mode works in the main checkout.
@@ -106,7 +106,7 @@ factory/README.md
 ```
 
 ```bash
-SRC=~/Documents/modeling-software-factory
+SRC=<path to the clone>
 for f in <the paths above> $(git -C "$SRC" ls-files factory/factorylib); do
   mkdir -p "$(dirname "$f")" && cp "$SRC/$f" "$f"
 done
@@ -134,7 +134,7 @@ chmod +x factory/checks.sh
 **`factory/config.json`.**
 
 - `base_remote`, `base_branch`, `push_remote`: what you decided in step 0.
-- `worktree_root`: `~/Documents/worktrees` unless the user chose another
+- `worktree_root`: `~/worktrees` unless the user chose another
   folder. Each job gets the worktree `<worktree_root>/<repo>-<job-id>`.
 - `test_command`: the command that runs tests. The gate runs it once per scope
   line of the job's spec, with the line's tokens appended. The default is
@@ -218,7 +218,7 @@ checkout when a session starts in a subfolder or a worktree.
              "Bash(git *push */<base_branch>)", "Bash(git *push */<base_branch> *)",
              "Bash(git *push * +<base_branch>*)"],
     "ask": ["Bash(gh pr ready*)", "Bash(gh * pr ready*)"],
-    "additionalDirectories": ["~/Documents/worktrees"] },
+    "additionalDirectories": ["<worktree_root>"] },
   "env": { "BASH_MAX_TIMEOUT_MS": "1320000" } }
 ```
 
@@ -445,7 +445,7 @@ Committed mode adds:
 
 To bring an installed factory up to date:
 
-1. `git -C ~/Documents/modeling-software-factory pull`.
+1. `git -C "$SRC" pull`, where `$SRC` is the clone.
 2. Delete `factory/factorylib/`, so a module that the template removed or
    renamed does not stay behind. Then copy the step 1 files again, over the
    old ones.

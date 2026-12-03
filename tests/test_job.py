@@ -444,17 +444,17 @@ class JobTest(unittest.TestCase):
 
     def test_fork_pr_head(self) -> None:
         f = Sandbox(self, remotes={"upstream": "https://github.com/pyro-ppl/numpyro.git",
-                                   "origin": "git@github.com:juanitorduz/numpyro.git"},
+                                   "origin": "git@github.com:alice/numpyro.git"},
                     base_remote="upstream", push_remote="origin", base_branch="master")
         f.ok("--help")  # the start-up sets GH_REPO, whatever the command
         self.assertEqual(os.environ["GH_REPO"], "pyro-ppl/numpyro")
         self.assertEqual(repo_slug("upstream", f.repo, f.run), "pyro-ppl/numpyro")
-        self.assertEqual(repo_slug("origin", f.repo, f.run), "juanitorduz/numpyro")
+        self.assertEqual(repo_slug("origin", f.repo, f.run), "alice/numpyro")
         job_id = f.to_review(1)
         self.assertEqual(job_id, "001-x")
         f.ok("advance", job_id, "needs-human")
         (create,) = f.cmds("gh", "pr", "create")
-        self.assertEqual(create[create.index("--head") + 1], "juanitorduz:factory/001-x")
+        self.assertEqual(create[create.index("--head") + 1], "alice:factory/001-x")
         self.assertEqual(create[create.index("--base") + 1], "master")
         self.assertEqual(f.cmds("git", "fetch"), [["git", "fetch", "upstream", "master"]])
         self.assertEqual(f.cmds("git", "push"), [["git", "push", "origin", "factory/001-x"]])
