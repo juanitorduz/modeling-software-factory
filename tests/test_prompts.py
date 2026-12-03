@@ -1,0 +1,88 @@
+"""Checks on the prompt files: the wrappers match the roles, and no upstream text is left."""
+
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+ROLES = ROOT / "factory" / "roles"
+SKILL = ROOT / ".claude" / "skills" / "factory" / "SKILL.md"
+# harness folder -> (allowed frontmatter keys, the key that lists skills)
+HARNESSES = {
+    ".claude": ({"name", "description", "tools", "model", "skills"}, "skills"),
+    ".omp": ({"name", "description", "tools", "model", "thinking-level", "autoloadSkills"}, "autoloadSkills"),
+}
+SKILLS = {
+    "intake": [],
+    "spec-writer": ["codebase-design"],
+    "builder": ["ponytail", "tdd", "diagnosing-bugs", "pr"],
+    "reviewer-code": ["ponytail-review"],
+    "reviewer-modeling": ["ponytail-review"],
+    "reviewer-security": ["ponytail-review"],
+}
+STALE = [
+    "factory/bin/route", "approver", "Port:", "SendMessage", ".worktrees", "gh issue comment",
+    "--label factory", "gh pr create", "git push -u", "push, and", "opens the draft PR",
+    "agent-browser", "merge-checks", "reviewer-ux", "reviewer-ui",
+]
+
+
+def names(folder):
+    return sorted(p.stem for p in folder.glob("*.md"))
+
+
+def parse(path):
+    """Return (frontmatter dict, body). A value is a string, or a list for `- item` lines and `[a, b]`."""
+    lines = path.read_text().splitlines()
+    assert lines[0] == "---", path
+    end = lines.index("---", 1)
+    meta, key = {}, None
+    for line in lines[1:end]:
+        if line.startswith("  - "):
+            meta[key].append(line[4:].strip())
+            continue
+        key, _, value = line.partition(":")
+        value = value.strip()
+        if value.startswith("[") and value.endswith("]"):
+            value = [v.strip() for v in value[1:-1].split(",") if v.strip()]
+        meta[key] = value if value != "" else []
+    return meta, "\n".join(lines[end + 1:])
+
+
+def claude_skill(name):
+    return ("ponytail:" if name.startswith("ponytail") else "mattpocock-skills:") + name
+
+
+class PromptTests(unittest.TestCase):
+    def test_wrappers_match_roles(self):
+        roles = names(ROLES)
+        self.assertEqual(roles, sorted(SKILLS))
+        for harness, (allowed, skills_key) in HARNESSES.items():
+            folder = ROOT / harness / "agents"
+            self.assertEqual(names(folder), roles, harness)
+            for role in roles:
+                with self.subTest(harness=harness, role=role):
+                    meta, body = parse(folder / (role + ".md"))
+                    self.assertEqual(meta["name"], role)
+                    self.assertIn("`factory/roles/%s.md`" % role, body)
+                    self.assertLessEqual(set(meta), allowed)
+                    self.assertEqual(meta["model"], "fable" if role == "intake" else "opus")
+                    want = SKILLS[role]
+                    if harness == ".claude":
+                        want = [claude_skill(s) for s in want]
+                    self.assertEqual(meta.get(skills_key, []), want)
+                    if harness == ".omp":
+                        self.assertEqual(meta.get("thinking-level"), "high")
+
+    def test_no_stale_text(self):
+        files = [SKILL] + sorted(ROLES.glob("*.md"))
+        for harness in HARNESSES:
+            files += sorted((ROOT / harness / "agents").glob("*.md"))
+        for path in files:
+            text = path.read_text()
+            for stale in STALE:
+                with self.subTest(file=str(path.relative_to(ROOT)), stale=stale):
+                    self.assertNotIn(stale, text)
+
+
+if __name__ == "__main__":
+    unittest.main()
