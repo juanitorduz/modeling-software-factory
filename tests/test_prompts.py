@@ -52,11 +52,24 @@ type Meta = dict[str, str | list[str]]
 
 
 def names(folder: Path) -> list[str]:
+    """Return the names of the Markdown files in `folder`, without the suffix."""
     return sorted(p.stem for p in folder.glob("*.md"))
 
 
 def parse(path: Path) -> tuple[Meta, str]:
-    """Return (frontmatter dict, body). A value is a string, or a list for `- item` lines and `[a, b]`."""
+    """Split an agent file into its frontmatter and its body.
+
+    Parameters
+    ----------
+    path : Path
+        A Markdown file that starts with a ``---`` block.
+
+    Returns
+    -------
+    tuple[Meta, str]
+        The frontmatter and the body. A frontmatter value is a string, or a
+        list for ``- item`` lines and for ``[a, b]``.
+    """
     lines = path.read_text().splitlines()
     assert lines[0] == "---", path
     end = lines.index("---", 1)
@@ -80,10 +93,13 @@ def parse(path: Path) -> tuple[Meta, str]:
 
 
 def claude_skill(name: str) -> str:
+    """Return the name Claude Code uses for a skill: its plugin, a colon, the skill."""
     return ("ponytail:" if name.startswith("ponytail") else "mattpocock-skills:") + name
 
 
 class PromptTests(unittest.TestCase):
+    """The agent files of both harnesses agree with the role files and with each other."""
+
     def test_wrappers_match_roles(self) -> None:
         roles = names(ROLES)
         self.assertEqual(roles, sorted(SKILLS))

@@ -27,7 +27,7 @@ repos:
         always_run: true
       - id: ty
         name: ty check
-        entry: uv run ty check factory/bin/job factory/bin/gate tests
+        entry: uv run ty check factory/bin/job factory/bin/gate factory/factorylib tests
         language: system
         pass_filenames: false
         always_run: true

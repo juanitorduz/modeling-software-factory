@@ -74,7 +74,9 @@ Where you work depends on the mode:
 
 ## 1. Copy
 
-Copy these files to the same paths, unchanged:
+Copy these files to the same paths, unchanged, and with them the tracked files
+of the package `factory/factorylib/`, which holds the code behind
+`factory/bin/job` and `factory/bin/gate`:
 
 ```
 .claude/skills/factory/SKILL.md
@@ -105,11 +107,13 @@ factory/README.md
 
 ```bash
 SRC=~/Documents/modeling-software-factory
-for f in <the paths above>; do
+for f in <the paths above> $(git -C "$SRC" ls-files factory/factorylib); do
   mkdir -p "$(dirname "$f")" && cp "$SRC/$f" "$f"
 done
 chmod +x factory/bin/job factory/bin/gate
 ```
+
+The package's files come from `git ls-files`, so no `__pycache__` comes along.
 
 Copy both sets of agent files even when only one harness is installed. Do not
 edit any of these files. What is specific to the project goes into the three
@@ -362,9 +366,11 @@ when a check fails. Tell the user what is broken when you cannot.
 
    When this fails, the factory can never pass a job.
 2. `factory/bin/job queue` runs without an error.
-3. `python3 -m json.tool factory/config.json` succeeds, and `package` is no
+3. `factory/bin/gate` with no argument prints its usage and exits 2. That
+   proves the entry point finds its package.
+4. `python3 -m json.tool factory/config.json` succeeds, and `package` is no
    longer `"__PACKAGE__"`.
-4. The merge guard, once per installed harness, from the folder that holds its
+5. The merge guard, once per installed harness, from the folder that holds its
    rules. Each run allows two commands, so only a deny rule can stop the first
    one. Claude Code, from the main checkout:
 
@@ -382,12 +388,16 @@ when a check fails. Tell the user what is broken when you cannot.
    The first command must be refused and the second must run. When both run,
    the rules are not in force. When both are refused, the check proved
    nothing. Fix either case before you hand over.
-5. Local mode: `git status --porcelain` in the main checkout lists none of the
+6. Local mode: `git status --porcelain` in the main checkout lists none of the
    files you copied or created.
-6. Committed mode:
+7. Committed mode:
    - the repo's hook runner passes on the copied files and changes none of
      them;
    - `git check-ignore factory/jobs/x` prints the path;
+   - `git status --porcelain --ignored factory/` shows nothing ignored, which
+     is a line that starts with `!!`, except `factory/jobs/`. When it lists
+     anything under `factory/factorylib/` or `factory/bin/`, stop: the
+     project's `.gitignore` would keep the factory's code out of the commit;
    - when the project builds a package, build the sdist and list it. It must
      hold no `factory/`, `.claude/` or `.omp/` entry.
 
@@ -436,7 +446,9 @@ Committed mode adds:
 To bring an installed factory up to date:
 
 1. `git -C ~/Documents/modeling-software-factory pull`.
-2. Copy the step 1 files again, over the old ones.
+2. Delete `factory/factorylib/`, so a module that the template removed or
+   renamed does not stay behind. Then copy the step 1 files again, over the
+   old ones.
 3. Never touch the three project files: `factory/config.json`,
    `factory/checks.sh` and `factory/PROJECT.md`. When the template's
    `config.json` has a new key, tell the user and let them add it.

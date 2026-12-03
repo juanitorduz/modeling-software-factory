@@ -1,4 +1,8 @@
-"""Tests for factory/bin/gate. Each test builds a temp repo; nothing touches the network."""
+"""Tests for the gate: ``factory/bin/gate`` end to end, and the parts of ``factorylib.gate``.
+
+The end-to-end tests build a temp repo and start the entry point as a
+subprocess. Nothing touches the network.
+"""
 
 import json
 import os
@@ -11,11 +15,16 @@ import tempfile
 import time
 import unicodedata
 import unittest
+from dataclasses import replace
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "factory"))
+
+from factorylib.gate import USAGE, Result, checks_md, headline, run_child
 
 type ConfigValue = str | int | list[str] | None
 
-GATE = Path(__file__).resolve().parents[1] / "factory" / "bin" / "gate"
+FACTORY = Path(__file__).resolve().parents[1] / "factory"
 
 RECORDER = """\
 import json, os, sys
@@ -48,11 +57,49 @@ BASE_FILES = {
 
 
 def scope(*lines: str) -> str:
+    """Write a spec whose test scope holds `lines`."""
     return "# Title\n\n## Test scope\n```\n" + "\n".join(lines) + "\n```\n"
 
 
+def install_gate(root: Path) -> Path:
+    """Copy the gate's entry point and the package into ``root/factory``.
+
+    Parameters
+    ----------
+    root : Path
+        A checkout that has no ``factory/bin`` yet.
+
+    Returns
+    -------
+    Path
+        The copied entry point, ``root/factory/bin/gate``.
+    """
+    entry = root / "factory" / "bin" / "gate"
+    entry.parent.mkdir(parents=True)
+    shutil.copy(FACTORY / "bin" / "gate", entry)
+    # This repo's own package can hold bytecode, because the tests import it.
+    shutil.copytree(FACTORY / "factorylib", root / "factory" / "factorylib",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    return entry
+
+
+def gone(pid: int) -> bool:
+    """Wait up to three seconds for a process to end, and tell whether it did."""
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
 class GateTest(unittest.TestCase):
+    """The entry point, started as a subprocess on a temp repo with one job."""
+
     def setUp(self) -> None:
+        """Make a repo, a linked worktree for job ``j1``, and an untracked factory."""
         self.tmp = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, str(self.tmp), True)
         self.main = self.tmp / "repo"
@@ -60,7 +107,9 @@ class GateTest(unittest.TestCase):
         self.record = self.tmp / "record.jsonl"
         self.job_dir = self.main / "factory" / "jobs" / "j1"
         self.env = {
-            **os.environ,
+            # A caller that turns bytecode off, or moves it, would hide a __pycache__ in the temp factory.
+            **{k: v for k, v in os.environ.items()
+               if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")},
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
@@ -80,8 +129,7 @@ class GateTest(unittest.TestCase):
                  str(self.wt), "origin/main")
 
         # The factory is untracked in the main checkout, as in a local install.
-        (self.main / "factory" / "bin").mkdir(parents=True)
-        shutil.copy(str(GATE), str(self.main / "factory" / "bin" / "gate"))
+        install_gate(self.main)
         (self.job_dir / "round-1").mkdir(parents=True)
         (self.job_dir / "job.json").write_text(json.dumps({"worktree": str(self.wt), "round": 1}))
         self.spec(scope("tests/test_a.py"))
@@ -91,27 +139,32 @@ class GateTest(unittest.TestCase):
     # helpers
 
     def git(self, cwd: Path, *args: str) -> str:
+        """Run git in `cwd` and return what it printed. Raise when it fails."""
         return subprocess.run(["git", *args], cwd=str(cwd), env=self.env, check=True,
                               capture_output=True, text=True).stdout
 
     def write(self, root: Path, files: dict[str, str]) -> None:
+        """Write `files`, a mapping of relative path to content, under `root`."""
         for name, content in files.items():
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
 
     def commit(self, files: dict[str, str]) -> None:
+        """Write `files` into the job's worktree and commit them on the job branch."""
         self.write(self.wt, files)
         self.git(self.wt, "add", "-A")
         self.git(self.wt, "commit", "-q", "-m", "change")
 
     def reset(self) -> None:
+        """Put the job branch back on the base, and forget the recorded test runs."""
         self.git(self.wt, "reset", "-q", "--hard", "origin/main")
         self.git(self.wt, "clean", "-fdq")
         if self.record.exists():
             self.record.unlink()
 
     def config(self, **over: ConfigValue) -> None:
+        """Write the factory's ``config.json``: the defaults below, then `over`."""
         cfg: dict[str, ConfigValue] = {
             "base_remote": "origin",
             "base_branch": "main",
@@ -127,44 +180,52 @@ class GateTest(unittest.TestCase):
         cfg.update(over)
         (self.main / "factory" / "config.json").write_text(json.dumps(cfg))
 
+    def drop_config(self, key: str) -> None:
+        """Take one key out of the factory's ``config.json``."""
+        path = self.main / "factory" / "config.json"
+        cfg = json.loads(path.read_text())
+        del cfg[key]
+        path.write_text(json.dumps(cfg))
+
     def spec(self, text: str) -> None:
+        """Write the job's ``spec.md``."""
         (self.job_dir / "spec.md").write_text(text)
 
     def checks(self, body: str) -> None:
+        """Write the stub ``checks.sh`` of the main checkout."""
         (self.main / "factory" / "checks.sh").write_text("#!/usr/bin/env bash\n" + body)
 
     def gate_cmd(self, *args: str) -> list[str]:
+        """Build the command that starts the gate on job ``j1`` with this interpreter."""
         return [sys.executable, str(self.main / "factory" / "bin" / "gate"), "j1", *args]
 
     def run_gate(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+        """Run the gate on job ``j1``, with `env` added to the test environment."""
         return subprocess.run(self.gate_cmd(*args), env={**self.env, **env}, cwd=str(self.tmp),
                               capture_output=True, text=True, timeout=30)
 
     def command_calls(self) -> list[list[str]]:
-        """The arguments of every run of the test command."""
+        """Return the arguments of every run of the test command."""
         if not self.record.exists():
             return []
         return [json.loads(line) for line in self.record.read_text().splitlines()]
 
     def assert_verdict(self, res: subprocess.CompletedProcess[str], verdict: str) -> None:
+        """Assert that the gate printed `verdict`, with its exit code and no traceback."""
         self.assertNotIn("Traceback", res.stdout + res.stderr)
         self.assertIn("GATE: " + verdict, res.stdout, res.stderr)
         self.assertEqual(res.returncode, 0 if verdict == "PASS" else 1)
 
     def snapshot(self) -> dict[str, bytes | None]:
+        """Read every file of the job folder, to show that a run wrote nothing."""
         return {str(p.relative_to(self.job_dir)): p.read_bytes() if p.is_file() else None
                 for p in sorted(self.job_dir.rglob("*"))}
 
     def assert_gone(self, pid: int) -> None:
-        end = time.monotonic() + 3
-        while time.monotonic() < end:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return
-            time.sleep(0.05)
-        os.kill(pid, signal.SIGKILL)
-        self.fail("the sleep started by checks.sh is still running")
+        """Fail, and kill the process, when it is still there after three seconds."""
+        if not gone(pid):
+            os.kill(pid, signal.SIGKILL)
+            self.fail("the sleep started by checks.sh is still running")
 
     # tests
 
@@ -240,26 +301,34 @@ class GateTest(unittest.TestCase):
         checks_md = (self.job_dir / "round-1" / "checks.md").read_text()
         self.assertTrue(checks_md.startswith("GATE: FAIL\n"))
         self.assertIn("- `tests/test_a.py`: exit 5", checks_md)
+        log = (self.job_dir / "round-1" / "checks.log").read_text()
+        self.assertTrue(log.endswith("gate: test command on tests/test_a.py failed with exit 5\n"), log)
 
     def test_protected_path_fails(self) -> None:
         def add() -> None:
+            """Add a new file under a protected folder."""
             self.commit({".github/workflows/x.yml": "on: push\n"})
 
         def rename() -> None:
+            """Rename a file into a protected folder, which git could report as a rename."""
             (self.wt / ".github" / "workflows").mkdir(parents=True)
             self.git(self.wt, "mv", "docs/ci.yml", ".github/workflows/x.yml")
             self.git(self.wt, "commit", "-q", "-m", "rename")
 
         def edit() -> None:
+            """Change a protected file."""
             self.commit({".pre-commit-config.yaml": "repos: [evil]\n"})
 
         def non_ascii() -> None:
+            """Add a file whose name git quotes unless asked for raw names."""
             self.commit({".github/workflows/\u00e9.yml": "on: push\n"})
 
         def double_quote() -> None:
+            """Add a file with a quote in its name."""
             self.commit({'.github/workflows/a"b.yml': "on: push\n"})
 
         def other_case() -> None:
+            """Add a file in a folder that differs from a protected one only by case."""
             self.commit({".Claude/agents/evil.md": "evil\n"})
 
         cases = [(add, ".github/workflows/x.yml"), (rename, ".github/workflows/x.yml"),
@@ -276,6 +345,8 @@ class GateTest(unittest.TestCase):
                 self.assertIn("protected paths changed", res.stdout)
                 self.assertIn(path, unicodedata.normalize("NFC", res.stdout))
                 self.assertEqual(self.command_calls(), [])
+                # Nothing of the branch runs once it has touched a protected path.
+                self.assertIn("- checks.sh: not run\n", (self.job_dir / "round-1" / "checks.md").read_text())
 
     def test_dirty_tree_fails_and_names_file(self) -> None:
         self.commit({"pkg/a.py": "A = 2\n"})
@@ -283,6 +354,9 @@ class GateTest(unittest.TestCase):
         res = self.run_gate()
         self.assert_verdict(res, "FAIL")
         self.assertIn("README.md", res.stdout)
+        problem = "uncommitted files after the checks, commit or remove them: README.md"
+        self.assertTrue(res.stdout.rstrip().endswith(f"; {problem})"), res.stdout)
+        self.assertTrue((self.job_dir / "round-1" / "checks.log").read_text().endswith(f"gate: {problem}\n"))
         # The rewritten file stays in place for the builder to commit.
         self.assertIn("README.md", self.git(self.wt, "status", "--porcelain"))
 
@@ -317,6 +391,7 @@ class GateTest(unittest.TestCase):
             self.assertLess(time.monotonic() - start, 5)
             self.assert_verdict(res, "FAIL")
             self.assertIn("timed out", res.stdout)
+            self.assertIn("; checks.sh timed out, the limit is 1s for the whole gate)", res.stdout)
             self.assert_gone(int(pidfile.read_text()))
 
         self.config(checks_timeout_seconds=30)
@@ -331,7 +406,7 @@ class GateTest(unittest.TestCase):
                         self.assertLess(time.monotonic(), end, "checks.sh never started")
                         time.sleep(0.05)
                     proc.send_signal(sig)
-                    self.assertNotEqual(proc.wait(timeout=5), 0)
+                    self.assertEqual(proc.wait(timeout=5), 128 + sig)
                 finally:
                     if proc.poll() is None:
                         proc.kill()
@@ -364,9 +439,7 @@ class GateTest(unittest.TestCase):
     def test_gate_refuses_linked_worktree_copy(self) -> None:
         # The main checkout holds factory/ but not factory/bin/job, as on a branch
         # from before a committed install. The job store is still there.
-        copy = self.wt / "factory" / "bin" / "gate"
-        copy.parent.mkdir(parents=True)
-        shutil.copy(str(GATE), str(copy))
+        copy = install_gate(self.wt)
         outside = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, outside, True)
         res = subprocess.run([sys.executable, str(copy), "j1"], env=self.env, cwd=outside,
@@ -436,6 +509,7 @@ class GateTest(unittest.TestCase):
 
     def test_bad_job_exits_2_without_traceback(self) -> None:
         def assert_refused(res: subprocess.CompletedProcess[str]) -> None:
+            """Assert exit 2 with one line on stderr: the gate could not run."""
             self.assertEqual(res.returncode, 2)
             self.assertNotIn("Traceback", res.stderr)
             self.assertEqual(len(res.stderr.strip().splitlines()), 1, res.stderr)
@@ -456,6 +530,62 @@ class GateTest(unittest.TestCase):
             assert_refused(res)
             self.assertIn(gone, res.stderr)
 
+        with self.subTest("round 0"):
+            (self.job_dir / "job.json").write_text(json.dumps({"worktree": str(self.wt), "round": 0}))
+            res = self.run_gate()
+            assert_refused(res)
+            self.assertEqual(res.stderr, "gate: j1 hasn't started a build round\n")
+
+    def test_wrong_arguments_print_the_usage(self) -> None:
+        gate = str(self.main / "factory" / "bin" / "gate")
+        for args in ([], ["--check"], ["--check", "j1"], ["j1", "--bogus"], ["j1", "--check", "more"]):
+            with self.subTest(args=args):
+                res = subprocess.run([sys.executable, gate, *args], env=self.env, cwd=str(self.tmp),
+                                     capture_output=True, text=True, timeout=30)
+                self.assertEqual((res.returncode, res.stdout, res.stderr), (2, "", "gate: " + USAGE + "\n"))
+
+    def test_a_failed_step_stops_the_later_ones_but_not_the_dirty_check(self) -> None:
+        self.commit({"pkg/a.py": "A = 2\n"})
+        self.checks("echo rewritten >> README.md\nexit 1\n")
+        # `false` as the interpreter: an import check that ran would add its own problem.
+        self.config(python="false")
+        res = self.run_gate()
+        self.assert_verdict(res, "FAIL")
+        self.assertIn("checks.sh failed with exit 1", res.stdout)
+        self.assertIn("README.md", res.stdout)
+        self.assertNotIn("import check", res.stdout)
+        checks_md = (self.job_dir / "round-1" / "checks.md").read_text()
+        self.assertIn("- checks.sh: exit 1\n", checks_md)
+        self.assertIn("- Import check: not run\n", checks_md)
+        self.assertIn("- `tests/test_a.py`: not run\n", checks_md)
+        self.assertEqual(self.command_calls(), [])
+
+    def test_all_steps_share_one_deadline(self) -> None:
+        self.commit({"pkg/a.py": "A = 2\n"})
+        # Each step alone fits in two seconds. Together they do not.
+        self.checks("sleep 1.2\n")
+        self.config(checks_timeout_seconds=2, package=None, test_command='bash -c "sleep 1.6" sh')
+        res = self.run_gate()
+        self.assert_verdict(res, "FAIL")
+        self.assertIn("; test command on tests/test_a.py timed out, the limit is 2s for the whole gate)", res.stdout)
+        checks_md = (self.job_dir / "round-1" / "checks.md").read_text()
+        self.assertIn("- checks.sh: exit 0\n", checks_md)
+        self.assertIn("- `tests/test_a.py`: timed out\n", checks_md)
+
+    def test_a_config_key_is_read_only_when_it_is_needed(self) -> None:
+        self.commit({"pkg/a.py": "A = 2\n"})
+        self.drop_config("code_patterns")
+        self.assert_verdict(self.run_gate(), "PASS")
+        self.assertEqual(self.command_calls(), [["tests/test_a.py"]])
+
+        self.reset()
+        self.commit({"docs/notes.md": "notes\n"})
+        self.spec(scope("none: docs only"))
+        self.config()
+        self.drop_config("scope_flags")
+        self.assert_verdict(self.run_gate(), "PASS")
+        self.assertEqual(self.command_calls(), [])
+
     def test_shebang_runs_with_the_callers_environment(self) -> None:
         self.commit({"pkg/a.py": "A = 2\n"})
         self.checks('echo "VIRTUAL_ENV=${VIRTUAL_ENV:-unset}"\necho "PATH0=${PATH%%:*}"\n')
@@ -474,6 +604,149 @@ class GateTest(unittest.TestCase):
         path0 = next(line for line in log.splitlines() if line.startswith("PATH0=")).removeprefix("PATH0=")
         self.assertEqual(path0, str(first))
         self.assertFalse(path0.startswith(str(cache) + os.sep), path0)
+        self.assertEqual(list((self.main / "factory").rglob("__pycache__")), [])
+
+
+PASSED = Result(
+    job_id="j1", round=2, commit="0123456789abcdef0123456789abcdef01234567", seconds=7,
+    package="pkg", protected=[],
+    scope=[("tests/test_a.py", ["tests/test_a.py"]),
+           ('tests/test_b.py -k "x or y"', ["tests/test_b.py", "-k", "x or y"])],
+    steps={"checks.sh": 0, "import check": 0, "test command on tests/test_a.py": 0,
+           'test command on tests/test_b.py -k "x or y"': 0},
+    dirty=[], problems=[], log="$ bash checks.sh\nok\n\n",
+)
+
+PASSED_MD = (
+    "GATE: PASS\n"
+    "COMMIT: 0123456789abcdef0123456789abcdef01234567\n"
+    "\n"
+    "## Summary\n"
+    "- Protected paths: none changed\n"
+    "- checks.sh: exit 0\n"
+    "- Import check: exit 0\n"
+    "- Uncommitted files: none\n"
+    "- Commit 0123456, 7s\n"
+    "\n"
+    "## Problems\n"
+    "None.\n"
+    "\n"
+    "## Test scope\n"
+    "- `tests/test_a.py`: exit 0\n"
+    '- `tests/test_b.py -k "x or y"`: exit 0\n'
+    "\n"
+    "## Log\n"
+    "Last 80 lines of checks.log:\n"
+    "\n"
+    "```\n"
+    "$ bash checks.sh\n"
+    "ok\n"
+    "```\n"
+)
+
+
+class TextTest(unittest.TestCase):
+    """`headline` and `checks_md` on hand-made results, with no repo and no child."""
+
+    def test_headline_of_a_pass(self) -> None:
+        self.assertEqual(headline(PASSED), "GATE: PASS (j1 round 2, 7s)")
+
+    def test_headline_names_every_problem(self) -> None:
+        failed = replace(PASSED, problems=["checks.sh failed with exit 1", "uncommitted files: a.py"])
+        self.assertEqual(headline(failed),
+                         "GATE: FAIL (j1 round 2, 7s; checks.sh failed with exit 1; uncommitted files: a.py)")
+
+    def test_checks_md_of_a_pass(self) -> None:
+        self.assertEqual(checks_md(PASSED), PASSED_MD)
+
+    def test_checks_md_of_a_fail(self) -> None:
+        failed = replace(
+            PASSED,
+            steps={"checks.sh": 0, "import check": 0, "test command on tests/test_a.py": 5},
+            dirty=["README.md", "pkg/a.py"],
+            problems=["test command on tests/test_a.py failed with exit 5", "uncommitted files: README.md"],
+        )
+        text = checks_md(failed)
+        self.assertTrue(text.startswith("GATE: FAIL\nCOMMIT: 0123456789abcdef0123456789abcdef01234567\n\n"))
+        self.assertIn("- Uncommitted files: README.md, pkg/a.py\n", text)
+        self.assertIn("## Problems\n"
+                      "- test command on tests/test_a.py failed with exit 5\n"
+                      "- uncommitted files: README.md\n\n", text)
+        # A scope line after the one that failed never ran.
+        self.assertIn("## Test scope\n"
+                      "- `tests/test_a.py`: exit 5\n"
+                      '- `tests/test_b.py -k "x or y"`: not run\n\n', text)
+
+    def test_checks_md_says_how_each_step_ended(self) -> None:
+        timed_out = replace(PASSED, scope=[], steps={"checks.sh": None},
+                            problems=["checks.sh timed out, the limit is 1s for the whole gate"])
+        text = checks_md(timed_out)
+        self.assertIn("- checks.sh: timed out\n", text)
+        self.assertIn("- Import check: not run\n", text)
+        self.assertIn("## Test scope\nNo tests run.\n\n", text)
+
+    def test_checks_md_names_the_protected_paths(self) -> None:
+        protected = ["A .github/workflows/x.yml", "M .pre-commit-config.yaml"]
+        blocked = replace(PASSED, protected=protected, scope=[], steps={},
+                          problems=["protected paths changed: " + ", ".join(protected)])
+        text = checks_md(blocked)
+        self.assertIn("- Protected paths: changed: A .github/workflows/x.yml, M .pre-commit-config.yaml\n", text)
+        self.assertIn("- checks.sh: not run\n", text)
+
+    def test_checks_md_says_when_the_import_check_is_skipped(self) -> None:
+        skipped = replace(PASSED, package=None, steps={"checks.sh": 0})
+        self.assertIn("- Import check: skipped, `package` is null\n", checks_md(skipped))
+
+    def test_checks_md_keeps_the_last_80_log_lines(self) -> None:
+        long = replace(PASSED, log="".join(f"line {i}\n" for i in range(1, 101)) + "\n\n")
+        text = checks_md(long)
+        self.assertIn("```\nline 21\n", text)
+        self.assertNotIn("line 20\n", text)
+        self.assertTrue(text.endswith("line 100\n```\n"))
+
+
+class ChildTest(unittest.TestCase):
+    """`run_child` on real commands in a temp folder."""
+
+    def setUp(self) -> None:
+        """Make the folder the commands run in."""
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.log: list[str] = []
+
+    def run_child(self, cmd: list[str], seconds: float = 30, env: dict[str, str] | None = None) -> int | None:
+        """Run `cmd` in the temp folder with a deadline `seconds` from now."""
+        return run_child(cmd, str(self.tmp), time.monotonic() + seconds, self.log, env)
+
+    def test_the_exit_code_and_the_output_come_back(self) -> None:
+        code = self.run_child(["bash", "-c", "pwd; echo to stderr >&2; exit 3"])
+        self.assertEqual(code, 3)
+        self.assertEqual(self.log, ["$ bash -c 'pwd; echo to stderr >&2; exit 3'\n",
+                                    f"{self.tmp}\nto stderr\n\n"])
+
+    def test_a_command_that_cannot_start_is_exit_127(self) -> None:
+        self.assertEqual(self.run_child(["no-such-command-for-the-gate"]), 127)
+        self.assertIn("gate: cannot start", self.log[1])
+
+    def test_the_environment_is_inherited_unless_one_is_given(self) -> None:
+        self.assertEqual(self.run_child(["bash", "-c", 'echo "home=$HOME"']), 0)
+        self.assertEqual(self.log[1], f"home={os.environ['HOME']}\n\n")
+        self.assertEqual(self.run_child(["bash", "-c", 'echo "home=$HOME"'], env={"HOME": "/given"}), 0)
+        self.assertEqual(self.log[3], "home=/given\n\n")
+
+    def test_a_timeout_kills_the_whole_group(self) -> None:
+        pidfile = self.tmp / "sleep.pid"
+        start = time.monotonic()
+        code = self.run_child(["bash", "-c", f"sleep 60 & echo $! > {shlex.quote(str(pidfile))}; wait"], 0.5)
+        self.assertIsNone(code)
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertTrue(gone(int(pidfile.read_text())), "the sleep outlived its group")
+
+    def test_a_background_process_does_not_outlive_its_command(self) -> None:
+        pidfile = self.tmp / "sleep.pid"
+        code = self.run_child(["bash", "-c", f"sleep 60 & echo $! > {shlex.quote(str(pidfile))}"])
+        self.assertEqual(code, 0)
+        self.assertTrue(gone(int(pidfile.read_text())), "the sleep outlived its command")
 
 
 if __name__ == "__main__":

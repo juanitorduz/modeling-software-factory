@@ -1,8 +1,6 @@
-"""Tests for factory/bin/job. No network: gh and remote git are faked."""
+"""Tests for the job command line, end to end. No network: gh and remote git are faked."""
 
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -14,6 +12,13 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "factory"))
+
+from factorylib import commands, shell
+from factorylib.github import MARKER, repo_slug
+from factorylib.jobs import JobStore
+from factorylib.stages import TRANSITIONS
+
 type Json = dict[str, Any]  # an issue, a PR or a job, as JSON data
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,22 +29,36 @@ GH_ALLOWED = {
     ("pr", "list"), ("pr", "view"), ("pr", "create"), ("pr", "edit"), ("pr", "comment"), ("pr", "close"),
 }
 REMOTE_GIT = {"fetch", "push", "pull"}
-_count = [0]
 
 
 def sh(*cmd: str, cwd: str | Path) -> str:
+    """Run a command in `cwd`, raise when it fails, and return its stripped stdout."""
     return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
-class Factory:
-    """A temp git repo with a copy of factory/, the job module loaded from it,
-    and a recorder in place of job.run."""
+class Sandbox:
+    """A temp git repo with a copy of ``factory/``, a fake GitHub and a recorder.
+
+    The job code runs in process, through ``commands.main``. Every command it
+    starts goes to `run`, which records it, answers ``gh`` and remote git from
+    memory, and lets local git run for real.
+
+    Parameters
+    ----------
+    test : unittest.TestCase
+        The test that owns the sandbox. `close` runs when the test ends.
+    remotes : dict[str, str] or None
+        Remote names and URLs. None means ``origin`` at ``o/r``.
+    **config : str or int
+        Values to change in the copy of ``config.json``.
+    """
 
     def __init__(self, test: unittest.TestCase, remotes: dict[str, str] | None = None, **config: str | int) -> None:
         self.tmp = Path(tempfile.mkdtemp()).resolve()
         test.addCleanup(self.close)
         self.repo = self.tmp / "proj"
-        shutil.copytree(ROOT / "factory", self.repo / "factory", ignore=shutil.ignore_patterns("jobs"))
+        self.script = self.repo / "factory" / "bin" / "job"
+        shutil.copytree(ROOT / "factory", self.repo / "factory", ignore=shutil.ignore_patterns("jobs", "__pycache__"))
         roles = self.repo / "factory" / "roles"
         roles.mkdir(exist_ok=True)
         for name in ("code", "modeling", "security"):
@@ -61,17 +80,8 @@ class Factory:
         # The fetch is faked, so the remote-tracking ref is made by hand.
         sh("git", "update-ref", base_ref, "HEAD", cwd=self.repo)
 
-        # Loading job sets GH_REPO and, under `uv run`, takes the virtual environment out of the process environment.
+        # `main` sets GH_REPO and, under `uv run`, takes the virtual environment out of the process environment.
         self.env = {key: os.environ.get(key) for key in ("GH_REPO", "VIRTUAL_ENV", "PATH")}
-        _count[0] += 1
-        loader = importlib.machinery.SourceFileLoader(f"factory_job_{_count[0]}",
-                                                      str(self.repo / "factory" / "bin" / "job"))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        assert spec is not None
-        self.job: Any = importlib.util.module_from_spec(spec)  # a script loaded by path: no static type
-        loader.exec_module(self.job)
-        self.real_run = self.job.run
-        self.job.run = self.run
 
         self.user = "juan"
         self.calls: list[tuple[list[str], str | None]] = []  # (argv, GH_REPO at the time)
@@ -82,8 +92,7 @@ class Factory:
         self.fail: list[tuple[str, ...]] = []  # argv prefixes; each makes the next matching call fail once
 
     def close(self) -> None:
-        for f in self.job._locks.values():
-            f.close()
+        """Put the environment back and delete the temp folder."""
         for key, value in self.env.items():
             if value is None:
                 os.environ.pop(key, None)
@@ -93,31 +102,45 @@ class Factory:
 
     # ---- The recorder ----
 
-    def run(self, cmd: list[str], cwd: str | Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+    def run(self, cmd: list[str], cwd: str | Path, check: bool = True) -> subprocess.CompletedProcess[str]:
+        """Record a command, check its folder, then fake it or run it; the `shell.Run` the job code gets."""
         self.calls.append((list(cmd), os.environ.get("GH_REPO")))
+        # What reads or moves the job's branch runs in its worktree. Everything else runs in the
+        # main checkout: every gh call, and the git commands that make, remove or name a branch.
+        in_worktree = cmd[0] == "git" and (cmd[1] in {"status", "rev-list", "rev-parse", "pull"}
+                                           or (cmd[1] == "push" and "--delete" not in cmd))
+        if in_worktree:
+            assert Path(cwd).parent == self.tmp / "wt", f"{cmd} ran in {cwd}, not in a job worktree"
+        else:
+            assert Path(cwd) == self.repo, f"{cmd} ran in {cwd}, not in the main checkout"
         for prefix in self.fail:
             if tuple(cmd[:len(prefix)]) == prefix:
                 self.fail.remove(prefix)
                 if check:
-                    raise self.job.Refused(f"`{' '.join(cmd)}` failed: no network")
+                    raise shell.Refused(f"`{' '.join(cmd)}` failed: no network")
                 return subprocess.CompletedProcess(cmd, 1, "", "no network")
         if cmd[0] == "gh":
             return subprocess.CompletedProcess(cmd, 0, self.gh(cmd[1:]), "")
         if cmd[0] == "git" and cmd[1] in REMOTE_GIT:
             code = 0 if cmd[1] != "pull" or self.pull_ok else 1
             if code and check:
-                raise self.job.Refused("pull failed")
+                raise shell.Refused("pull failed")
             return subprocess.CompletedProcess(cmd, code, "", "fatal: Not possible to fast-forward" if code else "")
-        return self.real_run(cmd, cwd=cwd or self.job.REPO, check=check)
+        return shell.run(cmd, cwd=cwd, check=check)
 
     def gh(self, a: list[str]) -> str:
+        """Answer one `gh` call, given its arguments, from the issues and PRs in memory."""
+
         def opt(name: str) -> str | None:
+            """Return the value after an option, or None when the option is absent."""
             return a[a.index(name) + 1] if name in a else None
 
         def arg(name: str) -> str:
+            """Return the value after an option the call must have."""
             return a[a.index(name) + 1]
 
-        def pick(obj: Json) -> Json:  # only the fields the command asked for
+        def pick(obj: Json) -> Json:
+            """Keep only the fields the command asked for with ``--json``."""
             return {k: obj[k] for k in arg("--json").split(",")}
 
         key = tuple(a[:2])
@@ -163,12 +186,14 @@ class Factory:
         raise AssertionError(f"gh call outside the contract: {a!r}")
 
     def add_pr(self, n: int, head: str, body: str = "") -> int:
+        """Put an open draft PR on the fake GitHub and return its number."""
         self.prs[n] = {"number": n, "url": f"https://github.com/o/r/pull/{n}", "state": "OPEN",
                        "isDraft": True, "head": head, "body": body, "comments": []}
         return n
 
     def add_issue(self, n: int, title: str = "X", labels: tuple[str, ...] = ("factory",),
                   assignees: tuple[str, ...] = ("juan",)) -> None:
+        """Put an open issue on the fake GitHub, by default one the factory accepts."""
         self.issues[n] = {
             "number": n, "title": title, "body": "Please add it.", "author": {"login": "ann"},
             "labels": [{"name": lab} for lab in labels], "state": "OPEN",
@@ -179,9 +204,11 @@ class Factory:
     # ---- Reading the record ----
 
     def cmds(self, *prefix: str, since: int = 0) -> list[list[str]]:
+        """Return the recorded commands that start with `prefix`, from call number `since` on."""
         return [c for c, _ in self.calls[since:] if tuple(c[:len(prefix)]) == prefix]
 
     def labels(self, n: int) -> set[str]:
+        """Return the names of the labels on an issue."""
         return {lab["name"] for lab in self.issues[n]["labels"]}
 
     def queue(self) -> dict[int, list[str]]:
@@ -190,42 +217,57 @@ class Factory:
         return {int(r[1]): r for r in rows}
 
     def state(self, job_id: str) -> Json:
+        """Return a job's ``job.json`` as it is on disk."""
         return json.loads((self.dir(job_id) / "job.json").read_text())
 
     def dir(self, job_id: str) -> Path:
+        """Return a job's folder."""
         return self.repo / "factory" / "jobs" / job_id
 
     # ---- Driving a job ----
 
     def cli(self, *args: str, stdin: str = "") -> tuple[str | int | None, str, str]:
-        """Run a job command. Returns (exit code, stdout, stderr)."""
+        """Run a job command. Returns (exit code, stdout, stderr).
+
+        Also checks the rule that makes a move safe to repeat: a comment of
+        the factory is the last call of its command.
+        """
         out, err = io.StringIO(), io.StringIO()
         code: str | int | None = 0
+        start = len(self.calls)
         old_stdin, sys.stdin = sys.stdin, io.StringIO(stdin)
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                self.job.main(list(args))
+                commands.main(list(args), self.script, run=self.run)
         except SystemExit as e:
             code = e.code
         finally:
             sys.stdin = old_stdin
+        marked = [i for i, (cmd, _) in enumerate(self.calls)
+                  if i >= start and cmd[0] == "gh" and cmd[2] == "comment"
+                  and cmd[cmd.index("--body") + 1].startswith(MARKER)]
+        assert marked in ([], [len(self.calls) - 1]), \
+            f"`job {' '.join(args)}` made calls after its comment: {self.calls[marked[0] + 1:]}"
         return code, out.getvalue(), err.getvalue()
 
     def ok(self, *args: str, stdin: str = "") -> str:
+        """Run a job command that must succeed, and return its stdout."""
         code, out, err = self.cli(*args, stdin=stdin)
         assert code == 0, f"job {' '.join(args)} failed: {err}"
         return out
 
     def create(self, n: int, title: str = "X") -> str:
+        """Add an issue and create its job. Returns the job id."""
         self.add_issue(n, title)
         return self.ok("create", str(n)).strip()
 
     def intake(self, job_id: str, decision: str = "ACCEPT", surfaces: str = "modeling", rescoped: str = "no") -> None:
+        """Write the job's ``intake.md``, as the intake agent does."""
         (self.dir(job_id) / "intake.md").write_text(
             f"DECISION: {decision}\nRESCOPED: {rescoped}\nRISK: low\nSURFACES: {surfaces}\n\nWhat intake says.\n")
 
     def build(self, job_id: str, status: str = "STATUS: READY") -> None:
-        """What the builder leaves: a commit, build.md and pr.md."""
+        """Commit a change and write ``build.md`` and ``pr.md``, as the builder does."""
         wt = self.state(job_id)["worktree"]
         self.clock += 1
         (Path(wt) / "change.txt").write_text(f"{self.clock}\n")
@@ -235,18 +277,21 @@ class Factory:
         (self.dir(job_id) / "pr.md").write_text("## What changed\nThe thing.\n")
 
     def gate(self, job_id: str, verdict: str = "PASS") -> None:
+        """Write ``checks.md`` for the job's HEAD, as the gate does."""
         j = self.state(job_id)
         head = sh("git", "rev-parse", "HEAD", cwd=j["worktree"])
         (self.dir(job_id) / f"round-{j['round']}" / "checks.md").write_text(
             f"GATE: {verdict}\nCOMMIT: {head}\n\nlog\n")
 
     def review(self, job_id: str, **verdicts: str) -> None:
+        """Write one review per reviewer of the round; PASS unless `verdicts` says otherwise."""
         j = self.state(job_id)
         for r in j["agents"]["reviewers"]:
             (self.dir(job_id) / f"round-{j['round']}" / f"review-{r}.md").write_text(
                 f"VERDICT: {verdicts.get(r, 'PASS')}\n\n## Summary\n- fine\n")
 
     def to_build(self, n: int, title: str = "X", **intake: str) -> str:
+        """Take a new issue through intake and spec. Returns the job id, in ``build``."""
         job_id = self.create(n, title)
         self.intake(job_id, **intake)
         self.ok("advance", job_id, "spec")
@@ -255,7 +300,7 @@ class Factory:
         return job_id
 
     def round(self, job_id: str, **verdicts: str) -> None:
-        """build → gate → review, with the reviews written."""
+        """Take the job from build through the gate to review, with the reviews written."""
         self.build(job_id)
         self.ok("advance", job_id, "gate")
         self.gate(job_id)
@@ -263,15 +308,17 @@ class Factory:
         self.review(job_id, **verdicts)
 
     def to_review(self, n: int, title: str = "X", **verdicts: str) -> str:
+        """Take a new issue to ``review``, with the reviews written. Returns the job id."""
         job_id = self.to_build(n, title)
         self.round(job_id, **verdicts)
         return job_id
 
 
 class JobTest(unittest.TestCase):
+    """The job command line on a `Sandbox`, one path or rule per test."""
 
     def test_walk_every_path(self) -> None:
-        f = Factory(self, max_rounds=3)
+        f = Sandbox(self, max_rounds=3)
 
         # Accept to READY, then a person merges the PR on GitHub.
         a = f.to_review(1, "Alpha")
@@ -336,7 +383,7 @@ class JobTest(unittest.TestCase):
         f.ok("advance", d, "rejected")
         self.assertFalse(Path(f.state(d)["worktree"]).exists())
 
-        self.assertEqual(set(f.job.TRANSITIONS["review"]), {"build", "needs-human"})
+        self.assertEqual(set(TRANSITIONS["review"]), {"build", "needs-human"})
         for cmd, _ in f.calls:
             self.assertNotIn("merge", cmd)
             self.assertNotIn("pr ready", " ".join(cmd[:3]))
@@ -351,7 +398,7 @@ class JobTest(unittest.TestCase):
                 self.assertFalse(arg == f.base or arg.endswith(":" + f.base) or arg.endswith("/" + f.base), cmd)
 
     def test_worktree_exists_before_intake(self) -> None:
-        f = Factory(self)
+        f = Sandbox(self)
         # The main checkout sits on a feature branch, ahead of the base.
         base = sh("git", "rev-parse", "origin/main", cwd=f.repo)
         sh("git", "checkout", "-q", "-b", "feature", cwd=f.repo)
@@ -369,7 +416,7 @@ class JobTest(unittest.TestCase):
     def test_pr_only_after_reviews(self) -> None:
         for verdict, first in (("PASS", "READY"), ("CHANGES", "ESCALATE")):
             with self.subTest(first):
-                f = Factory(self, max_rounds=1)
+                f = Sandbox(self, max_rounds=1)
                 job_id = f.to_review(1, modeling=verdict)
                 self.assertEqual(f.cmds("git", "push"), [])
                 self.assertEqual(f.cmds("gh", "pr"), [])
@@ -385,7 +432,7 @@ class JobTest(unittest.TestCase):
                 self.assertTrue(f.prs[41]["isDraft"])
 
     def test_pr_reused_after_crash(self) -> None:
-        f = Factory(self)
+        f = Sandbox(self)
         job_id = f.to_review(1)
         self.assertIsNone(f.state(job_id)["pr"])
         f.add_pr(7, "factory/" + job_id, "old body")
@@ -396,12 +443,13 @@ class JobTest(unittest.TestCase):
         self.assertTrue(f.prs[7]["body"].startswith("Closes #1\n"))
 
     def test_fork_pr_head(self) -> None:
-        f = Factory(self, remotes={"upstream": "https://github.com/pyro-ppl/numpyro.git",
+        f = Sandbox(self, remotes={"upstream": "https://github.com/pyro-ppl/numpyro.git",
                                    "origin": "git@github.com:juanitorduz/numpyro.git"},
                     base_remote="upstream", push_remote="origin", base_branch="master")
+        f.ok("--help")  # the start-up sets GH_REPO, whatever the command
         self.assertEqual(os.environ["GH_REPO"], "pyro-ppl/numpyro")
-        self.assertEqual(f.job.repo_slug("upstream"), "pyro-ppl/numpyro")
-        self.assertEqual(f.job.repo_slug("origin"), "juanitorduz/numpyro")
+        self.assertEqual(repo_slug("upstream", f.repo, f.run), "pyro-ppl/numpyro")
+        self.assertEqual(repo_slug("origin", f.repo, f.run), "juanitorduz/numpyro")
         job_id = f.to_review(1)
         self.assertEqual(job_id, "001-x")
         f.ok("advance", job_id, "needs-human")
@@ -413,7 +461,7 @@ class JobTest(unittest.TestCase):
         self.assertTrue(all(repo == "pyro-ppl/numpyro" for cmd, repo in f.calls if cmd[0] == "gh"))
 
     def test_rescoped_body_says_part_of(self) -> None:
-        f = Factory(self)
+        f = Sandbox(self)
         for n, rescoped, start in ((1, "yes", "Part of #1\n\n"), (2, "no", "Closes #2\n\n")):
             job_id = f.to_build(n, rescoped=rescoped)
             f.round(job_id)
@@ -423,14 +471,15 @@ class JobTest(unittest.TestCase):
             self.assertIn("## What changed", body)
 
     def test_create_needs_label_and_assignee(self) -> None:
-        f = Factory(self)
+        f = Sandbox(self)
         f.add_issue(1, assignees=("someone-else",))
         f.add_issue(2, labels=())
         for n, why in ((1, "assigned"), (2, "labeled")):
             code, _, err = f.cli("create", str(n))
             self.assertNotEqual(code, 0)
             self.assertIn(why, err)
-        self.assertEqual(f.job.all_jobs(), [])
+        with JobStore(f.repo / "factory" / "jobs") as store:
+            self.assertEqual(store.all(), [])
         self.assertEqual(f.cmds("git", "worktree"), [])
         f.ok("queue")
         (listing,) = f.cmds("gh", "issue", "list")
@@ -438,7 +487,7 @@ class JobTest(unittest.TestCase):
         self.assertEqual(listing[listing.index("--label") + 1], "factory")
 
     def test_unknown_surface_refused(self) -> None:
-        f = Factory(self)
+        f = Sandbox(self)
         job_id = f.create(1)
         f.intake(job_id, surfaces="ui")
         code, _, err = f.cli("advance", job_id, "spec")
@@ -453,7 +502,7 @@ class JobTest(unittest.TestCase):
         self.assertEqual(f.state(job_id)["agents"]["reviewers"], ["code", "modeling", "security"])
 
     def test_feedback_refuses_diverged_branch(self) -> None:
-        f = Factory(self)
+        f = Sandbox(self)
         job_id = f.to_review(1)
         f.ok("advance", job_id, "needs-human")
         f.pull_ok = False
@@ -468,7 +517,7 @@ class JobTest(unittest.TestCase):
         self.assertEqual(f.state(job_id)["stage"], "build")
 
     def test_answer_posts_unmarked(self) -> None:
-        f = Factory(self)
+        f = Sandbox(self)
         job_id = f.create(1)
         f.intake(job_id, "NEEDS-INFO")
         f.ok("advance", job_id, "needs-info")
@@ -477,12 +526,12 @@ class JobTest(unittest.TestCase):
         ((cmd, repo),) = [(c, r) for c, r in f.calls[mark:] if c[:3] == ["gh", "issue", "comment"]]
         body = cmd[cmd.index("--body") + 1]
         self.assertEqual(body, "Use weekly data.")
-        self.assertFalse(body.startswith(f.job.MARKER))
+        self.assertFalse(body.startswith(MARKER))
         self.assertEqual(repo, "o/r")
         self.assertEqual(f.state(job_id)["stage"], "intake")
 
     def test_needs_human_labels_and_comments(self) -> None:
-        f = Factory(self, max_rounds=1)
+        f = Sandbox(self, max_rounds=1)
 
         ready = f.to_review(1, "Ready")
         mark = len(f.calls)
@@ -535,7 +584,7 @@ class JobTest(unittest.TestCase):
         self.assertIn("factory:needs-human", f.labels(4))
 
     def test_job_refuses_linked_worktree_copy(self) -> None:
-        f = Factory(self)
+        f = Sandbox(self)
         linked = f.tmp / "linked"
         sh("git", "worktree", "add", "-q", "-b", "side", str(linked), cwd=f.repo)
         outside = f.tmp / "outside"
@@ -556,7 +605,7 @@ class JobTest(unittest.TestCase):
         self.assertIn("linked worktree", res.stderr)
 
     def test_queue_holds_and_answer_waits_for_a_slot(self) -> None:
-        f = Factory(self, concurrency=1)
+        f = Sandbox(self, concurrency=1)
         asked = f.create(1, "Asked")
         f.intake(asked, "NEEDS-INFO")
         f.ok("advance", asked, "needs-info")
@@ -580,7 +629,7 @@ class JobTest(unittest.TestCase):
         self.assertEqual(f.state(asked)["stage"], "intake")
 
     def test_gh_failure_leaves_needs_info_movable(self) -> None:
-        f = Factory(self)
+        f = Sandbox(self)
         job_id = f.create(1)
         f.intake(job_id, "NEEDS-INFO")
         # The label call fails: no comment went out, so the next try posts only one.
@@ -599,7 +648,7 @@ class JobTest(unittest.TestCase):
         self.assertEqual([p.name for p in f.dir(job_id).glob("intake*.md")], ["intake-1.md"])
 
     def test_reject_from_build_frees_the_slot(self) -> None:
-        f = Factory(self, concurrency=1)
+        f = Sandbox(self, concurrency=1)
         job_id = f.to_build(1, "Stuck")
         worktree = f.state(job_id)["worktree"]
         f.add_issue(2, "Next")
@@ -619,7 +668,7 @@ class JobTest(unittest.TestCase):
         f.ok("create", "2")
 
     def test_base_branch_in_job_json_is_refused(self) -> None:
-        f = Factory(self)
+        f = Sandbox(self)
         job_id = f.to_review(1)
         path = f.dir(job_id) / "job.json"
         for branch in ("main", "feature"):
@@ -633,7 +682,7 @@ class JobTest(unittest.TestCase):
         self.assertEqual(f.state(job_id)["stage"], "review")
 
     def test_all_reviews_pass_comment_after_escalate(self) -> None:
-        f = Factory(self, max_rounds=1)
+        f = Sandbox(self, max_rounds=1)
         job_id = f.to_review(1, modeling="CHANGES")
         f.ok("advance", job_id, "needs-human")
         comments = f.prs[f.state(job_id)["pr"]]["comments"]
@@ -642,7 +691,7 @@ class JobTest(unittest.TestCase):
             f.ok("feedback", job_id, stdin="Fix it.")
             f.round(job_id)
             f.ok("advance", job_id, "needs-human")
-            self.assertEqual(comments[1:], [f.job.MARKER + "\nAll reviews pass now."])
+            self.assertEqual(comments[1:], [MARKER + "\nAll reviews pass now."])
         self.assertEqual(first_line(f.dir(job_id) / "decision.md"), "READY")
 
         # A PR that never got "Draft, not ready" gets no comment.
@@ -654,15 +703,64 @@ class JobTest(unittest.TestCase):
             f.round(quiet)
 
     def test_job_runs_through_its_shebang(self) -> None:
-        f = Factory(self)
-        res = subprocess.run([str(f.repo / "factory" / "bin" / "job"), "--help"],
-                             cwd=f.tmp, capture_output=True, text=True)
+        f = Sandbox(self)
+        res = subprocess.run([str(f.script), "--help"], cwd=f.tmp, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("Usage:", res.stdout)
         self.assertIn("job answer <job>", res.stdout)
+        self.assertEqual(list((f.repo / "factory").rglob("__pycache__")), [])
+
+    def test_merged_needs_a_merged_pr_and_then_ends_the_job(self) -> None:
+        f = Sandbox(self)
+        job_id = f.to_review(1)
+        self.assertIsNone(f.state(job_id)["ended"])
+        f.ok("advance", job_id, "needs-human")
+        worktree, branch = Path(f.state(job_id)["worktree"]), "factory/" + job_id
+        mark = len(f.calls)
+        code, _, err = f.cli("advance", job_id, "merged")
+        self.assertEqual(code, 1)
+        self.assertIn("the PR isn't merged", err)
+        self.assertEqual(f.cmds("git", since=mark), [])
+        self.assertTrue(worktree.exists())
+        self.assertEqual(f.state(job_id)["stage"], "needs-human")
+
+        f.prs[f.state(job_id)["pr"]]["state"] = "MERGED"
+        mark = len(f.calls)
+        f.ok("advance", job_id, "merged")
+        self.assertEqual(f.cmds("git", since=mark), [
+            ["git", "push", "origin", "--delete", branch],
+            ["git", "worktree", "remove", "--force", str(worktree)],
+            ["git", "branch", "-D", branch],
+        ])
+        self.assertFalse(worktree.exists())
+        self.assertEqual(sh("git", "branch", "--list", branch, cwd=f.repo), "")
+        job = f.state(job_id)
+        self.assertEqual(job["stage"], "merged")
+        self.assertRegex(job["ended"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+    def test_summary_runs_from_a_folder_outside_the_repo(self) -> None:
+        f = Sandbox(self)
+        job_id = f.create(1)
+        outside = f.tmp / "outside"
+        outside.mkdir()
+        res = subprocess.run([sys.executable, str(f.script), "summary"], cwd=outside, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(job_id, res.stdout)
+        self.assertIn("total $0.00", res.stdout)
+
+    def test_no_base_remote_refuses_every_command_but_help(self) -> None:
+        f = Sandbox(self, remotes={"fork": "https://github.com/o/r.git"})
+        code, out, _ = f.cli("--help")
+        self.assertEqual((code, out), (0, commands.USAGE + "\n"))
+        for args in (("summary",), ("no-such-command",)):
+            code, _, err = f.cli(*args)
+            self.assertEqual(code, 1)
+            self.assertIn("git remote get-url origin", err)
+        self.assertEqual(f.calls, [])
 
 
 def first_line(path: Path) -> str:
+    """Return the first line of a file."""
     return path.read_text().split("\n", 1)[0]
 
 

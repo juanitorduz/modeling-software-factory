@@ -38,10 +38,10 @@ Install the modeling software factory in this project. Follow INSTALL.md in
 ```
 
 Your agent reads [`INSTALL.md`](INSTALL.md), checks the project, copies the
-skill, agents, roles, scripts and dashboard, fills `factory/config.json`,
-`factory/checks.sh` and `factory/PROJECT.md` for your repo, writes the
-permission rules that block merging, creates the labels and verifies the
-result.
+skill, agents, roles, dashboard and the two scripts with their package, fills
+`factory/config.json`, `factory/checks.sh` and `factory/PROJECT.md` for your
+repo, writes the permission rules that block merging, creates the labels and
+verifies the result.
 
 It asks you for one of two modes:
 
@@ -63,7 +63,7 @@ GPLv3 files would end up inside your package.
   you use. The agents load their skills at run time.
 - [`uv`](https://docs.astral.sh/uv/). The two scripts run through it on Python
   3.12 or later. uv finds or downloads a fitting interpreter, so the system
-  `python3` does not matter. The scripts use only the standard library.
+  `python3` does not matter. The factory's code uses only the standard library.
 - `git`, and an authenticated [`gh`](https://cli.github.com/) that can push to
   the repo that takes your branches.
 - In the project: a hook runner, `pre-commit` or `prek`, and a test runner.
@@ -214,15 +214,16 @@ back on its own. The watch has not yet run on a real job.
 .claude/agents/<role>.md          Claude Code wrapper for each role
 .omp/agents/<role>.md             omp wrapper for each role
 factory/roles/<role>.md           the role prompts, shared by both harnesses
-factory/bin/job                   state machine; the only code that talks to GitHub
-factory/bin/gate                  protected paths, checks.sh, scoped tests, timeout
+factory/bin/job                   entry point: the state machine; the only command that talks to GitHub
+factory/bin/gate                  entry point: protected paths, checks.sh, scoped tests, timeout
+factory/factorylib/               the Python package with the code behind the two entry points
 factory/checks.sh                 per project: set up the worktree, run the hooks
 factory/config.json               per project: remotes, labels, test command, limits, prices
 factory/PROJECT.md                per project: what it is, setup, commands, hot spots
 factory/dashboard.html            the board
 factory/LICENSE                   the GPLv3 text that travels with the copied files
 factory/README.md                 a notice that names the paths the license covers
-tests/                            unit tests for the scripts and prompts, template only
+tests/                            unit tests for the factory's code and the prompts, template only
 pyproject.toml  uv.lock           the uv environment for the tests, ruff, ty and pre-commit; template only
 .pre-commit-config.yaml           the template's own hooks: ruff, ty and file hygiene; template only
 .github/workflows/ci.yml          the hooks and the unit tests on pull requests; template only
@@ -257,12 +258,15 @@ uv run pre-commit run --all-files
 uv run python -m unittest discover tests
 ```
 
-The hooks run `ruff check`, `ty check factory/bin/job factory/bin/gate tests`
-and a few file checks, and they refuse a commit on `main`. ruff's ANN rules
-make a missing type hint a lint error. `ruff format` is not used. The
-environment needs Python 3.12 or later, and `.python-version` pins 3.12. Its
-only dependencies are ruff, ty and pre-commit, in the dev group, because the
-scripts use only the standard library. CI runs the same hooks once, and the
+The hooks run `ruff check`,
+`ty check factory/bin/job factory/bin/gate factory/factorylib tests` and a few
+file checks, and they refuse a commit on `main`. ruff's ANN rules make a
+missing type hint a lint error. Its `D` rules, with the numpy convention, ask
+for a docstring on every module, class and function. `ruff format` is not
+used. The environment needs Python 3.12 or later, and `.python-version` pins
+3.12. Its only dependencies are ruff, ty and pre-commit, in the dev group,
+because the factory's code uses only the standard library. CI runs the same
+hooks once, and the
 unit tests on Python 3.12 and 3.14, for every pull request and for pushes to
 `main`.
 
