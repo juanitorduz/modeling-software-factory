@@ -122,7 +122,7 @@ TRANSITIONS = {
 | `intake → spec` | Posts intake's decision on the issue, as upstream. Sets `agents.reviewers`. |
 | `intake → needs-info`, `→ rejected` | As upstream: posts intake's text on the issue, then adds the `needs_info` label, or removes the queue label on a reject. |
 | `needs-info → intake` | As upstream: the author or the operator replied on the issue. Removes the `needs_info` label and refreshes `issue.md`. |
-| `build → gate` | Requires `STATUS: READY`, a clean tree, commits ahead of the base. |
+| `build → gate` | Requires `STATUS: READY`, `pr.md`, a clean tree, commits ahead of the base. |
 | `gate → review` | Requires `GATE: PASS` for HEAD. No push. |
 | `review → build` | A review says CHANGES and rounds remain. |
 | `review → needs-human` | Requires `pr.md`. Writes `decision.md`: `READY` when every review passed, `ESCALATE` when CHANGES remain in the last round, then one line per reviewer with its verdict and the round. Pushes the branch to `push_remote`. Looks for an open PR with `gh pr list --head <branch>`; creates a draft PR when there is none, otherwise updates its body. Labels the issue `needs_human`. On `ESCALATE` it comments on the PR: "Draft, not ready: the <reviewer names> review still asks for changes." No local path appears in a comment. A `READY` PR gets no comment. Never marks the PR ready. |
