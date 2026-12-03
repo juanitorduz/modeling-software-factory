@@ -22,6 +22,7 @@ differ, it names both.
 ```
 /factory run          drain the queue: every open queued issue, `concurrency` at a time; also resumes
 /factory run <n>      run one issue now
+/factory prune        delete merged jobs: their folders, worktrees and local branches
 /factory <anything>   talk to the factory: ask about jobs, give feedback, file a feature
 ```
 
@@ -253,6 +254,27 @@ the author has answered shows as `resume`: run
 Run one issue with the same steps. If `factory/bin/job queue` shows a job for
 it, resume that job; otherwise `factory/bin/job create <n>`. Finish with the
 summary line for that job.
+
+## /factory prune
+
+Run `factory/bin/job queue` and start nothing from its rows. It moves every
+job whose PR was merged on GitHub to `merged`, which removes the job's
+worktree and deletes its remote branch; stop any agents still running for
+such a job. Report every `skip` row that says a PR could not be closed out:
+that job is not pruned. Then run `factory/bin/job prune`. For every job in
+`merged` it deletes `factory/jobs/<id>/` with every file in it, and any local
+branch the merge left, and prints `<id>: pruned`. The dashboard shows one card
+per folder, so a pruned job leaves it. `job prune` changes nothing on GitHub:
+the issue, the PR and its comments stay.
+
+It keeps a merged job whose issue is still open, labeled and assigned to the
+operator, and prints `<id>: kept`: without the folder, the next run would
+build that issue again. Tell the user to close the issue or remove its queue
+label, then prune again. Jobs in any other stage stay, `rejected` too. If it
+refuses, tell the user why, and that the jobs after that one were not checked.
+Report the pruned and the kept ids. The next job may reuse a pruned job's
+number, and a pruned job's issue runs again as a new job when someone reopens
+it with the queue label still on it.
 
 ## /factory <anything>
 
