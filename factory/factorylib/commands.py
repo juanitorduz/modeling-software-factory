@@ -10,6 +10,7 @@ prints the reason and sets the exit code.
 
 import os
 import re
+import shutil
 import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -21,7 +22,7 @@ from factorylib.context import Factory, LinkedWorktreeError, use_callers_environ
 from factorylib.github import GitHub, Issue, repo_slug
 from factorylib.issue import replied_since_question, write_issue_md
 from factorylib.jobs import Job, JobStore
-from factorylib.shell import Refused, Run
+from factorylib.shell import Refused, Run, require
 from factorylib.stages import TERMINAL, WAITING, Session, advance, git, now, require_slot, running, sync
 
 # Printed by `--help` and after a bad command. Other tools and the prompts
@@ -44,6 +45,7 @@ Usage:
   job reject <job>               any unfinished job → rejected, with your reason (stdin) as rejection.md
   job sync <job>                 refresh reviews, gate and cost from the job's files
   job summary [<job>...]         table of jobs: issue, stage, PR, cost, time
+  job prune                      delete merged jobs: the folder and any local branch left; a job whose issue is still queued stays
 
 <job> is a job id (004-dark-mode) or an issue number (12)."""
 
@@ -424,6 +426,59 @@ def summary(factory: Factory, store: JobStore, args: list[str]) -> None:
     print(f"total ${sum(j['cost_usd'] for j in jobs):.2f} (API-equivalent, factory agents only)")
 
 
+def prune(s: Session) -> None:
+    """Delete every merged job whose issue is no longer queued: its folder, and its local branch if left.
+
+    Prints one line per merged job: ``<id>: pruned``, or ``<id>: kept`` and
+    why. The move to ``merged`` already removes the worktree and the branch;
+    this deletes a branch that is left, then the folder with every file in
+    it. It reads the queue once and changes nothing on GitHub. Jobs in any
+    other stage stay, ``rejected`` too. The next job may reuse a pruned job's
+    number, because `create` numbers from the folders.
+
+    Parameters
+    ----------
+    s : Session
+        Gives the jobs, the queue label from the config, the client that
+        lists the queued issues, and the function that starts git in the main
+        checkout.
+
+    Raises
+    ------
+    Refused
+        If the issues cannot be listed. If a merged job's ``job.json`` names a
+        branch that is not the job's, its worktree folder exists, or its
+        branch cannot be deleted: that job and the ones after it stay, the
+        ones before it are pruned.
+    """
+    label = s.factory.config["labels"]["queue"]
+    merged = [j for j in s.store.all() if j["stage"] == "merged"]
+    # Without its folder, an issue that is still queued is a new issue to the next run.
+    queued = {i["number"] for i in s.github.queued_issues(label)} if merged else set()
+    for j in merged:
+        if j["issue"] in queued:
+            print(f"{j['id']}: kept, issue #{j['issue']} is still open and labeled {label}")
+            continue
+        # job.json sits in a folder every agent can write to, and this deletes the branch it names.
+        require(j["branch"] == f"factory/{j['id']}", f"{j['id']}: job.json names a branch that is not this job's")
+        # Anchored like the git call below, which matches a relative path against the end of
+        # any worktree's path.
+        worktree = s.factory.repo / j["worktree"]
+        # The move to merged removes the worktree. One that exists was made later, or the job
+        # never merged; it may hold work.
+        require(not worktree.exists(), f"{j['id']}: the worktree {worktree} exists; remove it, then prune again")
+        # Git still lists a worktree whose folder was deleted by hand, and keeps its branch.
+        # Both calls may fail without harm: normally the merge already removed both.
+        s.run(["git", "worktree", "remove", str(worktree)], cwd=s.factory.repo, check=False)
+        deleted = s.run(["git", "branch", "-D", j["branch"]], cwd=s.factory.repo, check=False)
+        # A branch that is left is checked out: the job has a worktree that job.json does not name.
+        left = s.run(["git", "show-ref", "--verify", "--quiet", f"refs/heads/{j['branch']}"],
+                     cwd=s.factory.repo, check=False).returncode == 0
+        require(not left, f"{j['id']}: can't delete the branch {j['branch']}: {deleted.stderr.strip()}")
+        shutil.rmtree(s.store.job_dir(j["id"]))
+        print(f"{j['id']}: pruned")
+
+
 def main(argv: list[str], script: Path, run: Run = shell.run) -> None:
     """Run one ``job`` command.
 
@@ -488,6 +543,8 @@ def main(argv: list[str], script: Path, run: Run = shell.run) -> None:
                 print(f"{job['id']}: {job['stage']} round {job['round']} gate {job['gate'] or '-'} {reviews}".rstrip())
             elif cmd == "summary":
                 summary(factory, store, args)
+            elif cmd == "prune" and not args:
+                prune(s)
             else:
                 die(f"bad arguments: {' '.join(argv)}\n\n{USAGE}")
         except Refused as e:

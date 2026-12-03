@@ -129,12 +129,14 @@ runs `gh`.
 ```
 /factory run          work through the queue, `concurrency` jobs at a time; also resumes
 /factory run <n>      one issue now
+/factory prune        delete merged jobs: their folders, worktrees and local branches
 /factory <anything>   talk to the factory: ask about jobs, give feedback, answer a question
 ```
 
-In Oh My Pi the same commands are `/skill:factory run`, `/skill:factory run <n>`
-and `/skill:factory <anything>`. Start omp at the repo root, because it reads
-its permission rules only from the folder a session starts in.
+In Oh My Pi the same commands are `/skill:factory run`, `/skill:factory run <n>`,
+`/skill:factory prune` and `/skill:factory <anything>`. Start omp at the repo
+root, because it reads its permission rules only from the folder a session
+starts in.
 
 To change a draft pull request, tell the factory what you want with
 `/factory`. To drop a job that waits on you or on the issue's author, tell the
@@ -178,7 +180,13 @@ gh label edit <old> --name <new>
   factory labels are removed.
 
 After you merge a pull request on GitHub, the next run sees it, removes the
-job's worktree and deletes the remote branch.
+job's worktree and deletes the remote branch. The job's folder stays, and so
+does its card on the dashboard, until you run `/factory prune`. That deletes
+the folder of every merged job, with its spec, build notes and reviews. The
+pull request and the issue comments stay on GitHub. The folder is also what
+makes a run skip a merged job's issue. So a merged job whose issue is still
+open and labeled is not pruned, and a pruned job's issue runs again when you
+reopen it with the label still on it.
 
 ## Dashboard
 

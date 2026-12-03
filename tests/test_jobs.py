@@ -57,6 +57,16 @@ class JobStoreTest(TempDirTest):
         with JobStore(self.root) as store, self.assertRaisesRegex(Refused, "^no job 001-a$"):
             store.load("001-a")
 
+    def test_load_refuses_a_job_json_that_names_another_job(self) -> None:
+        self.put("001-a", 9)
+        self.put("002-b", 7)
+        for content, named in (({"id": "002-b", "issue": 9}, "'002-b'"), ({"issue": 9}, "None")):
+            with self.subTest(content=content):
+                (self.root / "001-a" / "job.json").write_text(json.dumps(content))
+                with JobStore(self.root) as store, \
+                        self.assertRaisesRegex(Refused, f"^001-a: job.json names the job {named}$"):
+                    store.all()
+
     def test_resolve_takes_a_job_id_or_an_issue_number(self) -> None:
         self.put("001-a", 9)
         self.put("002-b", 7)

@@ -313,6 +313,15 @@ class Sandbox:
         self.round(job_id, **verdicts)
         return job_id
 
+    def to_merged(self, n: int, title: str = "X") -> str:
+        """Take a new issue to ``merged``: every review passes and a person merges the PR. Returns the job id."""
+        job_id = self.to_review(n, title)
+        self.ok("advance", job_id, "needs-human")
+        self.prs[self.state(job_id)["pr"]]["state"] = "MERGED"
+        self.issues[n]["state"] = "CLOSED"  # the PR says "Closes #n"
+        self.ok("advance", job_id, "merged")
+        return job_id
+
 
 class JobTest(unittest.TestCase):
     """The job command line on a `Sandbox`, one path or rule per test."""
@@ -737,6 +746,94 @@ class JobTest(unittest.TestCase):
         job = f.state(job_id)
         self.assertEqual(job["stage"], "merged")
         self.assertRegex(job["ended"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+    def test_prune_deletes_merged_jobs_and_keeps_the_rest(self) -> None:
+        f = Sandbox(self)
+        part = f.to_merged(1, "Alpha")
+        f.issues[1]["state"] = "OPEN"  # its PR said "Part of #1", so the merge left the issue open and labeled
+        merged = f.to_merged(2, "Beta")
+        worktree = f.state(merged)["worktree"]
+        waiting = f.to_review(3, "Gamma")
+        f.ok("advance", waiting, "needs-human")
+        rejected = f.create(4, "Delta")
+        f.ok("reject", rejected, stdin="Not now.")
+
+        code, out, err = f.cli("prune", merged)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("bad arguments", err)
+
+        mark = len(f.calls)
+        self.assertEqual(f.ok("prune"),
+                         f"{part}: kept, issue #1 is still open and labeled factory\n{merged}: pruned\n")
+        # One read of the queue and nothing else on GitHub: no other gh call and no push.
+        self.assertEqual([c[:3] for c in f.cmds("gh", since=mark)], [["gh", "issue", "list"]])
+        self.assertEqual(f.cmds("git", since=mark), [
+            ["git", "worktree", "remove", worktree],
+            ["git", "branch", "-D", "factory/" + merged],
+            ["git", "show-ref", "--verify", "--quiet", "refs/heads/factory/" + merged],
+        ])
+        self.assertEqual(sorted(p.name for p in (f.repo / "factory" / "jobs").iterdir()), [part, waiting, rejected])
+        self.assertTrue(Path(f.state(waiting)["worktree"]).exists())
+        self.assertNotIn(merged, f.ok("summary"))
+        # The kept folder is what makes the next run skip issue #1.
+        self.assertEqual(f.queue()[1][0], "skip")
+
+        f.issues[1]["state"] = "CLOSED"
+        self.assertEqual(f.ok("prune"), f"{part}: pruned\n")
+        mark = len(f.calls)
+        self.assertEqual(f.ok("prune"), "")
+        self.assertEqual(f.calls[mark:], [])
+
+    def test_prune_deletes_the_branch_of_a_worktree_folder_deleted_by_hand(self) -> None:
+        f = Sandbox(self)
+        job_id = f.to_review(1, "Alpha")
+        f.ok("advance", job_id, "needs-human")
+        shutil.rmtree(f.state(job_id)["worktree"])
+        f.prs[f.state(job_id)["pr"]]["state"] = "MERGED"
+        f.issues[1]["state"] = "CLOSED"
+        f.ok("advance", job_id, "merged")
+        # The folder was gone, so the move to merged left the branch, and git still lists the worktree.
+        self.assertNotEqual(sh("git", "branch", "--list", "factory/" + job_id, cwd=f.repo), "")
+
+        self.assertEqual(f.ok("prune"), f"{job_id}: pruned\n")
+        self.assertEqual(sh("git", "branch", "--list", "factory/*", cwd=f.repo), "")
+        self.assertNotIn("refs/heads/factory/", sh("git", "worktree", "list", "--porcelain", cwd=f.repo))
+        self.assertFalse(f.dir(job_id).exists())
+
+    def test_prune_refuses_what_it_cannot_safely_delete(self) -> None:
+        f = Sandbox(self)
+        job_id = f.to_merged(1, "Alpha")
+        live = f.to_build(2, "Beta")
+        f.issues[2]["state"] = "CLOSED"
+        path, job = f.dir(job_id) / "job.json", f.state(job_id)
+        live_path, live_job = f.dir(live) / "job.json", f.state(live)
+        worktree = Path(live_job["worktree"])
+        # job.json sits in a folder every agent can write to.
+        for change in ({"id": ".."}, {"id": live, "branch": "factory/" + live},
+                       {"branch": "main"}, {"branch": "factory/" + live}):
+            with self.subTest(change=change):
+                path.write_text(json.dumps(job | change))
+                mark = len(f.calls)
+                code, out, err = f.cli("prune")
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("job.json names", err)
+                self.assertEqual(f.cmds("git", since=mark), [])
+                self.assertTrue(path.exists())
+
+        # A relative worktree path: git would match it against the end of the live job's worktree path.
+        path.write_text(json.dumps(job | {"worktree": worktree.name}))
+        # A job that never merged keeps its work, whatever its job.json says.
+        live_path.write_text(json.dumps(live_job | {"stage": "merged"}))
+        code, out, err = f.cli("prune")
+        self.assertEqual((code, out), (1, f"{job_id}: pruned\n"))
+        self.assertIn(f"the worktree {worktree} exists", err)
+        live_path.write_text(json.dumps(live_job | {"stage": "merged", "worktree": "/nonexistent/x"}))
+        code, out, err = f.cli("prune")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(f"can't delete the branch factory/{live}", err)
+        self.assertTrue(live_path.exists())
+        self.assertTrue(worktree.exists())
+        self.assertNotEqual(sh("git", "branch", "--list", "factory/" + live, cwd=f.repo), "")
 
     def test_summary_runs_from_a_folder_outside_the_repo(self) -> None:
         f = Sandbox(self)
