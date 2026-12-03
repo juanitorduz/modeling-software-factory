@@ -112,8 +112,8 @@ chmod +x factory/bin/job factory/bin/gate
 
 Copy both sets of agent files even when only one harness is installed. Do not
 edit any of these files. What is specific to the project goes into the three
-files of step 2. Do not copy the root `README.md`, `INSTALL.md`, `LICENSE`,
-`tests/` or `docs/`. They belong to the template, not to the user's project.
+files of step 2. Do not copy the root `README.md`, `INSTALL.md`, `LICENSE` or
+`tests/`. They belong to the template, not to the user's project.
 
 ## 2. Create and fill the project files
 
