@@ -34,14 +34,20 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 
+
+def die(msg):
+    print(f"gate: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
 # Worktree guard: a job worktree can hold its own copy of the factory. Only the
 # main checkout's copy has the job store, so refuse to run from any other.
 _common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
                          cwd=REPO, capture_output=True, text=True)
 if _common.returncode == 0:
     _main = Path(_common.stdout.strip()).parent.resolve()
-    if _main != REPO and (_main / "factory" / "bin" / "job").exists():
-        sys.exit(f"gate: this copy is in a linked worktree. Run {_main / 'factory' / 'bin' / 'gate'}")
+    if _main != REPO and (_main / "factory").is_dir():
+        die(f"this copy is in a linked worktree. Run {_main / 'factory' / 'bin' / 'gate'}")
 
 FACTORY = REPO / "factory"
 CONFIG = json.loads((FACTORY / "config.json").read_text())
@@ -62,17 +68,15 @@ class ScopeError(Exception):
     pass
 
 
-def die(msg):
-    print(f"gate: {msg}", file=sys.stderr)
-    sys.exit(2)
-
-
 def stop(signum, frame):
     sys.exit(128 + signum)  # unwinds through run(), whose finally kills the child's group
 
 
 def git(worktree, *args):
-    res = subprocess.run(["git", *args], cwd=worktree, capture_output=True, text=True)
+    try:
+        res = subprocess.run(["git", *args], cwd=worktree, capture_output=True, text=True)
+    except OSError as e:
+        die(f"cannot run git in the worktree {worktree}: {e.strerror}")
     if res.returncode != 0:
         die(f"`git {' '.join(args)}` failed: {res.stderr.strip()}")
     return res.stdout
@@ -162,6 +166,8 @@ def run(cmd, worktree, deadline, log, env=None):
 
 def gate(job_id, check):
     job_dir = FACTORY / "jobs" / job_id
+    if not (job_dir / "job.json").is_file():
+        die(f"no job {job_id}")
     job = json.loads((job_dir / "job.json").read_text())
     worktree = job["worktree"]
     if job["round"] < 1:
@@ -176,8 +182,9 @@ def gate(job_id, check):
     start = time.monotonic()
     deadline = start + timeout
     commit = git(worktree, "rev-parse", "HEAD").strip()
-    changed = [tuple(line.split("\t", 1)) for line in
-               git(worktree, "diff", "--no-renames", "--name-status", f"{base}...HEAD").splitlines()]
+    # -z: git prints raw names; without it a name with a quote or a non-ASCII letter is quoted.
+    parts = git(worktree, "diff", "-z", "--no-renames", "--name-status", f"{base}...HEAD").split("\0")
+    changed = list(zip(parts[::2], parts[1::2]))
 
     log = []
     problems = []  # why the gate fails
@@ -193,8 +200,10 @@ def gate(job_id, check):
         elif code != 0:
             problems.append(f"{name} failed with exit {code}")
 
+    # Lower case on both sides: on a disk that ignores case, .Claude/ is .claude/.
     protected = [f"{status} {path}" for status, path in changed
-                 if any(fnmatch.fnmatch(path, pattern) for pattern in CONFIG["protected_paths"])]
+                 if any(fnmatch.fnmatchcase(path.lower(), pattern.lower())
+                        for pattern in CONFIG["protected_paths"])]
     if protected:
         problems.append("protected paths changed: " + ", ".join(protected))
     scope = []
@@ -245,8 +254,6 @@ def gate(job_id, check):
         f"GATE: {verdict}\nCOMMIT: {commit}\n\n"
         "## Summary\n" + "\n".join(f"- {s}" for s in summary) + "\n\n"
         "## Problems\n" + ("\n".join(f"- {p}" for p in problems) if problems else "None.") + "\n\n"
-        "## Protected paths\n"
-        + ("\n".join(f"- {p}" for p in protected) if protected else "None changed.") + "\n\n"
         "## Test scope\n"
         + ("\n".join(f"- `{line}`: {outcome('pytest ' + line)}" for line, _ in scope)
            if scope else "No pytest run.")

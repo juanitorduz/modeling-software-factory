@@ -73,6 +73,7 @@ class Factory:
         self.prs = {}
         self.pull_ok = True
         self.clock = 0
+        self.fail = []  # argv prefixes; each makes the next matching call fail once
 
     def close(self):
         for f in self.job._locks.values():
@@ -87,6 +88,12 @@ class Factory:
 
     def run(self, cmd, cwd=None, check=True):
         self.calls.append((list(cmd), os.environ.get("GH_REPO")))
+        for prefix in self.fail:
+            if tuple(cmd[:len(prefix)]) == prefix:
+                self.fail.remove(prefix)
+                if check:
+                    raise self.job.Refused("`%s` failed: no network" % " ".join(cmd))
+                return subprocess.CompletedProcess(cmd, 1, "", "no network")
         if cmd[0] == "gh":
             return subprocess.CompletedProcess(cmd, 0, self.gh(cmd[1:]), "")
         if cmd[0] == "git" and cmd[1] in REMOTE_GIT:
@@ -165,6 +172,11 @@ class Factory:
 
     def labels(self, n):
         return {l["name"] for l in self.issues[n]["labels"]}
+
+    def queue(self):
+        """`job queue` as {issue number: row}."""
+        rows = [line.split("\t") for line in self.ok("queue").splitlines()]
+        return {int(r[1]): r for r in rows}
 
     def state(self, job_id):
         return json.loads((self.dir(job_id) / "job.json").read_text())
@@ -423,6 +435,10 @@ class JobTest(unittest.TestCase):
             self.assertIn("reviewer-%s.md" % name, err)
         self.assertEqual(f.state(job_id)["stage"], "intake")
         self.assertEqual(f.cmds("gh", "issue", "comment"), [])
+        # A capital letter still names the role file, in lower case.
+        f.intake(job_id, surfaces="Modeling, Security")
+        f.ok("advance", job_id, "spec")
+        self.assertEqual(f.state(job_id)["agents"]["reviewers"], ["code", "modeling", "security"])
 
     def test_feedback_refuses_diverged_branch(self):
         f = Factory(self)
@@ -493,6 +509,19 @@ class JobTest(unittest.TestCase):
         self.assertIn("Needs a decision.", f.prs[f.state(ready)["pr"]]["comments"][-1])
         self.assertIn("factory:needs-human", f.labels(1))
 
+        # The gate failed in the last round: the decision goes on the issue, with no push and no PR.
+        failed = f.to_build(4, "Failed")
+        f.build(failed)
+        f.ok("advance", failed, "gate")
+        f.gate(failed, "FAIL")
+        mark = len(f.calls)
+        f.ok("advance", failed, "needs-human")
+        self.assertEqual(f.cmds("git", "push", since=mark), [])
+        self.assertEqual(f.cmds("gh", "pr", since=mark), [])
+        self.assertIsNone(f.state(failed)["pr"])
+        self.assertIn("The gate failed", f.issues[4]["comments"][-1]["body"])
+        self.assertIn("factory:needs-human", f.labels(4))
+
     def test_job_refuses_linked_worktree_copy(self):
         f = Factory(self)
         linked = f.tmp / "linked"
@@ -507,6 +536,110 @@ class JobTest(unittest.TestCase):
                              cwd=outside, capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("job answer", res.stdout)
+        # The main checkout switches to a branch from before the install: only the folder stays.
+        (f.repo / "factory" / "bin" / "job").unlink()
+        res = subprocess.run([sys.executable, str(linked / "factory" / "bin" / "job"), "queue"],
+                             cwd=outside, capture_output=True, text=True)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("linked worktree", res.stderr)
+
+    def test_queue_holds_and_answer_waits_for_a_slot(self):
+        f = Factory(self, concurrency=1)
+        asked = f.create(1, "Asked")
+        f.intake(asked, "NEEDS-INFO")
+        f.ok("advance", asked, "needs-info")
+        busy = f.create(2, "Busy")
+        f.add_issue(3, "Later")
+        self.assertEqual({n: r[0] for n, r in f.queue().items()}, {1: "wait", 2: "resume", 3: "hold"})
+
+        mark = len(f.calls)
+        code, _, err = f.cli("answer", asked, stdin="Weekly data.")
+        self.assertNotEqual(code, 0)
+        self.assertIn("concurrency 1 reached", err)
+        self.assertEqual(f.cmds("gh", "issue", "comment", since=mark), [])
+        self.assertEqual(f.state(asked)["stage"], "needs-info")
+
+        # The author replied, but the slot is still taken.
+        f.issues[1]["comments"].append({"author": {"login": "ann"}, "body": "Weekly.", "createdAt": "2026-01-02T00:00:00Z"})
+        self.assertEqual({n: r[0] for n, r in f.queue().items()}, {1: "hold", 2: "resume", 3: "hold"})
+        f.ok("reject", busy, stdin="Not now.")
+        self.assertEqual({n: r[0] for n, r in f.queue().items()}, {1: "resume", 3: "hold"})
+        f.ok("answer", asked, stdin="Weekly data.")
+        self.assertEqual(f.state(asked)["stage"], "intake")
+
+    def test_gh_failure_leaves_needs_info_movable(self):
+        f = Factory(self)
+        job_id = f.create(1)
+        f.intake(job_id, "NEEDS-INFO")
+        # The label call fails: no comment went out, so the next try posts only one.
+        f.fail.append(("gh", "issue", "edit"))
+        self.assertNotEqual(f.cli("advance", job_id, "needs-info")[0], 0)
+        self.assertEqual(f.cmds("gh", "issue", "comment"), [])
+        f.ok("advance", job_id, "needs-info")
+        self.assertEqual(len(f.cmds("gh", "issue", "comment")), 1)
+        # The issue fetch fails on the way back: intake.md is still in place.
+        f.fail.append(("gh", "issue", "view"))
+        self.assertNotEqual(f.cli("advance", job_id, "intake")[0], 0)
+        self.assertEqual(f.state(job_id)["stage"], "needs-info")
+        self.assertTrue((f.dir(job_id) / "intake.md").exists())
+        f.ok("advance", job_id, "intake")
+        self.assertEqual(f.state(job_id)["stage"], "intake")
+        self.assertEqual([p.name for p in f.dir(job_id).glob("intake*.md")], ["intake-1.md"])
+
+    def test_reject_from_build_frees_the_slot(self):
+        f = Factory(self, concurrency=1)
+        job_id = f.to_build(1, "Stuck")
+        worktree = f.state(job_id)["worktree"]
+        f.add_issue(2, "Next")
+        self.assertNotEqual(f.cli("create", "2")[0], 0)
+        f.issues[1]["state"] = "CLOSED"
+        rows = f.queue()
+        self.assertEqual((rows[1][0], rows[2][0]), ("skip", "hold"))
+        self.assertIn("job reject", rows[1][4])
+
+        f.ok("reject", job_id, stdin="The issue was closed.")
+        self.assertEqual(f.state(job_id)["stage"], "rejected")
+        self.assertFalse(Path(worktree).exists())
+        self.assertNotIn("factory", f.labels(1))
+        self.assertIn("The issue was closed.", f.issues[1]["comments"][-1]["body"])
+        self.assertIn(["git", "push", "origin", "--delete", "factory/" + job_id], f.cmds("git", "push"))
+        self.assertEqual(f.queue()[2][0], "new")
+        f.ok("create", "2")
+
+    def test_base_branch_in_job_json_is_refused(self):
+        f = Factory(self)
+        job_id = f.to_review(1)
+        path = f.dir(job_id) / "job.json"
+        for branch in ("main", "feature"):
+            path.write_text(json.dumps(dict(f.state(job_id), branch=branch)))
+            for args in (("advance", job_id, "needs-human"), ("reject", job_id)):
+                code, _, err = f.cli(*args, stdin="No.")
+                self.assertNotEqual(code, 0)
+                self.assertIn("not a job branch", err)
+        self.assertEqual(f.cmds("git", "push"), [])
+        self.assertEqual(f.cmds("gh", "pr"), [])
+        self.assertEqual(f.state(job_id)["stage"], "review")
+
+    def test_all_reviews_pass_comment_after_escalate(self):
+        f = Factory(self, max_rounds=1)
+        job_id = f.to_review(1, modeling="CHANGES")
+        f.ok("advance", job_id, "needs-human")
+        comments = f.prs[f.state(job_id)["pr"]]["comments"]
+        self.assertEqual(len(comments), 1)
+        for _ in range(2):  # the second READY in a row adds nothing
+            f.ok("feedback", job_id, stdin="Fix it.")
+            f.round(job_id)
+            f.ok("advance", job_id, "needs-human")
+            self.assertEqual(comments[1:], [f.job.MARKER + "\nAll reviews pass now."])
+        self.assertEqual(first_line(f.dir(job_id) / "decision.md"), "READY")
+
+        # A PR that never got "Draft, not ready" gets no comment.
+        quiet = f.to_review(2)
+        for _ in range(2):
+            f.ok("advance", quiet, "needs-human")
+            self.assertEqual(f.prs[f.state(quiet)["pr"]]["comments"], [])
+            f.ok("feedback", quiet, stdin="One more.")
+            f.round(quiet)
 
 
 def first_line(path):

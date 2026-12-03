@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import unittest
 from pathlib import Path
 
@@ -180,6 +181,15 @@ class GateTest(unittest.TestCase):
                 self.assert_verdict(res, "FAIL")
                 self.assertEqual(self.pytest_calls(), [])
 
+        # Git quotes a name with a non-ASCII letter unless asked for raw names.
+        self.reset()
+        self.commit({"pkg/mod\u00e9le.py": "B = 1\n"})
+        self.spec(scope("none: docs only"))
+        res = self.run_gate()
+        self.assert_verdict(res, "FAIL")
+        self.assertIn("none:", res.stdout)
+        self.assertEqual(self.pytest_calls(), [])
+
     def test_scope_runs_exactly_the_lines(self):
         self.commit({"pkg/a.py": "A = 2\n"})
         self.spec(SCOPE_EXAMPLE)
@@ -203,6 +213,13 @@ class GateTest(unittest.TestCase):
         self.assert_verdict(res, "PASS")
         self.assertEqual(self.pytest_calls(), [])
 
+        self.reset()
+        self.commit({"pkg/a.py": "A = 2\n"})
+        self.spec(scope("tests/test_a.py -m slow"))
+        res = self.run_gate()
+        self.assert_verdict(res, "PASS")
+        self.assertEqual(self.pytest_calls(), [["tests/test_a.py", "-m", "slow"]])
+
     def test_pytest_exit_5_fails(self):
         self.commit({"pkg/a.py": "A = 2\n"})
         res = self.run_gate(RECORD_EXIT="5")
@@ -224,15 +241,28 @@ class GateTest(unittest.TestCase):
         def edit():
             self.commit({".pre-commit-config.yaml": "repos: [evil]\n"})
 
+        def non_ascii():
+            self.commit({".github/workflows/\u00e9.yml": "on: push\n"})
+
+        def double_quote():
+            self.commit({'.github/workflows/a"b.yml': "on: push\n"})
+
+        def other_case():
+            self.commit({".Claude/agents/evil.md": "evil\n"})
+
         cases = [(add, ".github/workflows/x.yml"), (rename, ".github/workflows/x.yml"),
-                 (edit, ".pre-commit-config.yaml")]
+                 (edit, ".pre-commit-config.yaml"),
+                 (non_ascii, ".github/workflows/\u00e9.yml"),
+                 (double_quote, '.github/workflows/a"b.yml'),
+                 (other_case, ".Claude/agents/evil.md")]
         for change, path in cases:
             with self.subTest(change.__name__):
                 self.reset()
                 change()
                 res = self.run_gate()
                 self.assert_verdict(res, "FAIL")
-                self.assertIn(path, res.stdout)
+                self.assertIn("protected paths changed", res.stdout)
+                self.assertIn(path, unicodedata.normalize("NFC", res.stdout))
                 self.assertEqual(self.pytest_calls(), [])
 
     def test_dirty_tree_fails_and_names_file(self):
@@ -309,8 +339,19 @@ class GateTest(unittest.TestCase):
         self.assert_verdict(res, "FAIL")
         self.assertEqual(self.snapshot(), before)
 
+        self.checks('for i in $(seq 1 100); do echo "line $i"; done\n')
+        self.config(package=None)
+        res = self.run_gate("--check")
+        self.assert_verdict(res, "PASS")
+        lines = res.stdout.splitlines()
+        self.assertEqual(len(lines), 41)  # the verdict and the last 40 log lines
+        self.assertIn("line 100", lines)
+        self.assertNotIn("line 50", lines)
+        self.assertEqual(self.snapshot(), before)
+
     def test_gate_refuses_linked_worktree_copy(self):
-        (self.main / "factory" / "bin" / "job").write_text("")
+        # The main checkout holds factory/ but not factory/bin/job, as on a branch
+        # from before a committed install. The job store is still there.
         copy = self.wt / "factory" / "bin" / "gate"
         copy.parent.mkdir(parents=True)
         shutil.copy(str(GATE), str(copy))
@@ -318,10 +359,57 @@ class GateTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, outside, True)
         res = subprocess.run([sys.executable, str(copy), "j1"], env=self.env, cwd=outside,
                              capture_output=True, text=True, timeout=30)
-        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(res.returncode, 2)
         self.assertNotIn("Traceback", res.stderr)
         self.assertNotIn("GATE:", res.stdout)
         self.assertIn(str(self.main / "factory" / "bin" / "gate"), res.stdout + res.stderr)
+
+    def test_runs_the_main_checkout_checks(self):
+        self.config(protected_paths=[])
+        self.commit({"pkg/a.py": "A = 2\n",
+                     "factory/checks.sh": "echo from the worktree copy\nexit 1\n"})
+        res = self.run_gate()
+        self.assert_verdict(res, "PASS")
+        log = (self.job_dir / "round-1" / "checks.log").read_text()
+        self.assertIn("checks ran, base=origin/main", log)
+        self.assertNotIn("from the worktree copy", log)
+
+    def test_null_package_skips_the_import_check(self):
+        def import_checks():
+            calls = [json.loads(line) for line in self.record.read_text().splitlines()]
+            return [c for c in calls if c[0] == "-c"]
+
+        self.commit({"pkg/a.py": "A = 2\n"})
+        self.assert_verdict(self.run_gate(), "PASS")
+        self.assertEqual([c[2:] for c in import_checks()], [["pkg"]])
+
+        self.record.unlink()
+        self.config(package=None)
+        self.assert_verdict(self.run_gate(), "PASS")
+        self.assertEqual(import_checks(), [])
+        self.assertEqual(self.pytest_calls(), [["tests/test_a.py"]])
+
+    def test_bad_job_exits_2_without_traceback(self):
+        def assert_refused(res):
+            self.assertEqual(res.returncode, 2)
+            self.assertNotIn("Traceback", res.stderr)
+            self.assertEqual(len(res.stderr.strip().splitlines()), 1, res.stderr)
+            self.assertNotIn("GATE:", res.stdout)
+
+        gate = str(self.main / "factory" / "bin" / "gate")
+        for job_id in ("12", "nosuch"):
+            with self.subTest(job_id):
+                res = subprocess.run([sys.executable, gate, job_id], env=self.env,
+                                     cwd=str(self.tmp), capture_output=True, text=True, timeout=30)
+                assert_refused(res)
+                self.assertIn("no job " + job_id, res.stderr)
+
+        with self.subTest("worktree gone"):
+            gone = str(self.tmp / "gone")
+            (self.job_dir / "job.json").write_text(json.dumps({"worktree": gone, "round": 1}))
+            res = self.run_gate()
+            assert_refused(res)
+            self.assertIn(gone, res.stderr)
 
 
 if __name__ == "__main__":

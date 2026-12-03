@@ -13,7 +13,7 @@ Usage:
   job advance <job> <stage>      move a job to <stage>, or refuse
   job answer <job>               needs-info → intake, with your answer (stdin) posted on the issue
   job feedback <job>             needs-human → build, with your feedback (stdin) as feedback-<k>.md
-  job reject <job>               needs-info or needs-human → rejected, with your reason (stdin) as rejection.md
+  job reject <job>               any unfinished job → rejected, with your reason (stdin) as rejection.md
   job sync <job>                 refresh reviews, gate and cost from the job's files
   job summary [<job>...]         table of jobs: issue, stage, PR, cost, time
 
@@ -35,7 +35,7 @@ REPO = Path(__file__).resolve().parents[2]
 _common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
                          cwd=REPO, capture_output=True, text=True).stdout.strip()
 MAIN = Path(_common).resolve().parent if _common else REPO
-if MAIN != REPO and (MAIN / "factory" / "bin" / "job").exists():
+if MAIN != REPO and (MAIN / "factory").is_dir():  # factory/jobs/ is ignored, so the folder outlives a branch switch
     print(f"job: this copy is in a linked worktree; run {MAIN / 'factory' / 'bin' / 'job'}", file=sys.stderr)
     sys.exit(1)
 
@@ -60,7 +60,7 @@ TRANSITIONS = {
 }
 TERMINAL = {"merged", "rejected"}
 # Any unfinished job can move to merged once a person has merged its PR on
-# GitHub, also mid-round.
+# GitHub, also mid-round, and to rejected through `job reject`.
 WAITING = {"needs-info", "needs-human"}
 CONCURRENCY = CONFIG["concurrency"]
 
@@ -79,7 +79,10 @@ def now():
 
 
 def run(cmd, cwd=REPO, check=True):
-    res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    try:
+        res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    except FileNotFoundError as e:  # the worktree folder is gone, or git or gh is not installed
+        raise Refused(f"`{' '.join(cmd)}` can't run: {e.filename} doesn't exist")
     if check and res.returncode != 0:
         raise Refused(f"`{' '.join(cmd)}` failed: {(res.stderr or res.stdout).strip()}")
     return res
@@ -167,12 +170,17 @@ def require_slot(job_id):
 
 
 def resolve(arg):
+    # Always through all_jobs(): two commands then take the job locks in the same order.
+    jobs = all_jobs()
     if arg.isdigit():
-        matches = [j for j in all_jobs() if j["issue"] == int(arg)]
+        matches = [j for j in jobs if j["issue"] == int(arg)]
         if not matches:
             die(f"no job for issue #{arg}")
         return matches[0]
-    return load(arg)
+    matches = [j for j in jobs if j["id"] == arg]
+    if not matches:
+        die(f"no job {arg}")
+    return matches[0]
 
 
 def first_line(path):
@@ -338,8 +346,8 @@ def sync(job):
             "decision": h.get("DECISION"),
             "rescoped": h.get("RESCOPED") == "yes",
             "risk": h.get("RISK"),
-            "surfaces": [s.strip() for s in h.get("SURFACES", "").split(",")
-                         if s.strip() and s.strip() != "none"],
+            "surfaces": [s.strip().lower() for s in h.get("SURFACES", "").split(",")
+                         if s.strip() and s.strip().lower() != "none"],
         }
     if job["round"]:
         rd = round_dir(job)
@@ -424,17 +432,23 @@ def open_pr(job, changes):
         url = gh("pr", "create", "--draft", "--head", head, "--base", BASE,
                  "--title", h1.group(1).strip() if h1 else job["title"], "--body", body).strip().splitlines()[-1]
         job["pr"], job["pr_url"] = int(url.rstrip("/").rsplit("/", 1)[1]), url
-    if changes:
-        comment("pr", job["pr"], f"Draft, not ready: the {', '.join(changes)} review still asks for changes.")
 
 
 def advance(job, stage):
     old = job["stage"]
-    require(stage in TRANSITIONS.get(old, set()) or (stage == "merged" and old not in TERMINAL),
+    require(stage in TRANSITIONS.get(old, set()) or (stage in TERMINAL and old not in TERMINAL),
             f"{job['id']}: {old} → {stage} is not a legal transition")
+    # job.json sits in a folder every agent can write to, and this script
+    # pushes and deletes the branch it names.
+    require(job["branch"].startswith("factory/") and job["branch"] != BASE,
+            "job.json names a branch that is not a job branch")
     d = job_dir(job["id"])
     decision = header(d / "intake.md").get("DECISION") if (d / "intake.md").exists() else None
     intake_body = lambda: "\n".join((d / "intake.md").read_text().split("\n\n", 1)[1:]).strip()
+    # A comment can't be repeated safely. Each move runs the calls that can be
+    # (labels, PR close, push, PR create or edit) first and posts its comment
+    # last, so a failed call never leaves a second comment on the next try.
+    note = None
 
     if stage == "merged":
         require(job["pr"] and pr_state(job) == "MERGED", "the PR isn't merged")
@@ -443,15 +457,15 @@ def advance(job, stage):
         # GitHub may already have deleted the branch.
         run(["git", "push", PUSH_REMOTE, "--delete", job["branch"]], check=False)
 
-    elif stage == "rejected" and old in WAITING:
-        require((d / "rejection.md").exists(), "use `job reject` to reject a waiting job")
+    elif stage == "rejected" and (old != "intake" or (d / "rejection.md").exists()):
+        require((d / "rejection.md").exists(), "use `job reject` to reject a job")
         reason = (d / "rejection.md").read_text().split("\n", 1)[1].strip()
-        comment("issue", job["issue"], f"### Factory: rejected\n\n{reason}")
-        waiting = LABELS["needs_info"] if old == "needs-info" else LABELS["needs_human"]
-        label("issue", job["issue"], remove=f"{LABELS['queue']},{waiting}")
         if job["pr"]:
             gh("pr", "close", str(job["pr"]))
-            run(["git", "push", PUSH_REMOTE, "--delete", job["branch"]], check=False)
+        status = {"needs-info": LABELS["needs_info"], "needs-human": LABELS["needs_human"]}.get(old)
+        label("issue", job["issue"], remove=",".join(filter(None, [LABELS["queue"], status])))
+        run(["git", "push", PUSH_REMOTE, "--delete", job["branch"]], check=False)
+        note = ("issue", job["issue"], f"### Factory: rejected\n\n{reason}")
 
     elif old == "intake":
         want = {"needs-info": "NEEDS-INFO", "rejected": "REJECT", "spec": "ACCEPT"}[stage]
@@ -461,19 +475,21 @@ def advance(job, stage):
             i = job["intake"]
             job["agents"] = {"reviewers": role_reviewers(i["surfaces"])}
             title += f" (risk {i['risk']}, surfaces: {', '.join(i['surfaces']) or 'none'})"
-        comment("issue", job["issue"], f"{title}\n\n{intake_body()}")
-        if stage == "needs-info":
+        elif stage == "needs-info":
             label("issue", job["issue"], add=LABELS["needs_info"])
-        elif stage == "rejected":
+        else:
             label("issue", job["issue"], remove=LABELS["queue"])
+        note = ("issue", job["issue"], f"{title}\n\n{intake_body()}")
 
     elif old == "needs-info":
         require_slot(job["id"])
-        k = len(list(d.glob("intake-*.md"))) + 1
-        (d / "intake.md").rename(d / f"intake-{k}.md")
-        job["intake"] = None
         write_issue_md(job)
         label("issue", job["issue"], remove=LABELS["needs_info"])
+        # The rename comes last: a failed gh call above leaves the job as it was.
+        if (d / "intake.md").exists():
+            k = len(list(d.glob("intake-*.md"))) + 1
+            (d / "intake.md").rename(d / f"intake-{k}.md")
+        job["intake"] = None
 
     elif old == "spec":
         require((d / "spec.md").exists(), "spec.md doesn't exist")
@@ -523,27 +539,32 @@ def advance(job, stage):
             require(not changes or last, f"round {job['round']} of {job['round_limit']}: go to build")
             require((d / "pr.md").exists(), "pr.md doesn't exist")
             open_pr(job, changes)
+            if changes:
+                note = ("pr", job["pr"], f"Draft, not ready: the {', '.join(changes)} review still asks for changes.")
+            elif job.get("pr_says_not_ready"):
+                note = ("pr", job["pr"], "All reviews pass now.")
+            job["pr_says_not_ready"] = bool(changes)
 
     elif old == "needs-human":
-        feedback = sorted(d.glob("feedback-*.md"))
-        require(feedback and feedback[-1].stat().st_mtime > (d / "decision.md").stat().st_mtime,
+        newest = max(d.glob("feedback-*.md"), key=lambda p: p.stat().st_mtime, default=None)
+        require(newest and newest.stat().st_mtime > (d / "decision.md").stat().st_mtime,
                 "use `job feedback` to send a job back to the builder")
         job["round_limit"] = job["round"] + CONFIG["max_rounds"]
         next_round(job)
         label("issue", job["issue"], remove=LABELS["needs_human"])
 
     if stage == "needs-human":
+        label("issue", job["issue"], add=LABELS["needs_human"])
         if old != "review":  # blocked, or the gate failed: no push, the decision goes where people already look
             body = f"### Factory: needs a human\n\n{(d / 'decision.md').read_text().split(chr(10), 1)[1].strip()}"
-            if job["pr"]:
-                comment("pr", job["pr"], body)
-            else:
-                comment("issue", job["issue"], body)
-        label("issue", job["issue"], add=LABELS["needs_human"])
+            note = ("pr", job["pr"], body) if job["pr"] else ("issue", job["issue"], body)
 
     if stage in TERMINAL and Path(job["worktree"]).exists():
         run(["git", "worktree", "remove", "--force", job["worktree"]])
         run(["git", "branch", "-D", job["branch"]], check=False)
+
+    if note:
+        comment(*note)
 
     job["stage"] = stage
     job["ended"] = now() if stage in TERMINAL | WAITING else None
@@ -578,6 +599,8 @@ def cmd_create(number):
     job_id = f"{max(numbers, default=0) + 1:03d}-{slugify(issue['title'])}"
     branch = f"factory/{job_id}"
     worktree = Path(CONFIG["worktree_root"]).expanduser() / f"{MAIN.name}-{job_id}"
+    # The folder comes first: it takes the number, so a retry after a kill gets a new one.
+    job_dir(job_id).mkdir()
     # The worktree exists before intake, so intake reads the base branch and
     # not whatever the main checkout has checked out.
     try:
@@ -586,7 +609,6 @@ def cmd_create(number):
         run(["git", "worktree", "add", "--no-track", "-b", branch, str(worktree), BASE_REF])
     except Refused as e:
         die(str(e))
-    job_dir(job_id).mkdir()
     job = {
         "id": job_id, "issue": issue["number"], "title": issue["title"], "issue_url": issue["url"],
         "pr": None, "pr_url": None,
@@ -594,6 +616,7 @@ def cmd_create(number):
         "worktree": str(worktree),
         "stage": "intake", "round": 0, "round_limit": CONFIG["max_rounds"],
         "intake": None, "agents": None, "gate": None, "reviews": {},
+        "pr_says_not_ready": False,  # the PR's last factory comment is "Draft, not ready"
         "cost_usd": 0.0, "started": now(), "ended": None,
     }
     write_issue_md(job)
@@ -606,9 +629,15 @@ def cmd_queue():
     concurrency slots; the rest show as `hold` until a running job finishes."""
     jobs = {j["issue"]: j for j in all_jobs()}
     # A job is done once its PR is merged on GitHub, which also closes the issue.
+    # A failure here is one job's problem: it gets a `skip` row and the rest still print.
+    failed = {}
     for j in jobs.values():
-        if j["stage"] not in TERMINAL and j["pr"] and pr_state(j) == "MERGED":
-            save(advance(sync(j), "merged"))
+        if j["stage"] not in TERMINAL and j["pr"]:
+            try:
+                if pr_state(j) == "MERGED":
+                    save(advance(sync(j), "merged"))
+            except Refused as e:
+                failed[j["issue"]] = " ".join(str(e).split())
     issues = gh_json("issue", "list", "--label", LABELS["queue"], "--assignee", "@me", "--state", "open",
                      "--limit", "200", "--json", "number,title")
     open_numbers = {i["number"] for i in issues}
@@ -616,6 +645,8 @@ def cmd_queue():
     for issue in sorted(issues, key=lambda i: i["number"]):
         n = issue["number"]
         j = jobs.get(n)
+        if n in failed:
+            continue
         if not j:
             new_rows.append(("new", n, "-", "-", issue["title"]))
         elif j["stage"] == "needs-info":
@@ -634,8 +665,12 @@ def cmd_queue():
         else:
             running_rows.append(("resume", n, j["id"], j["stage"], f"round {j['round']}"))
     for n, j in sorted(jobs.items()):
-        if n not in open_numbers and j["stage"] not in TERMINAL | WAITING:
-            other_rows.append(("skip", n, j["id"], j["stage"], f"issue is closed or no longer labeled {LABELS['queue']}"))
+        if n in failed:
+            other_rows.append(("skip", n, j["id"], j["stage"], f"can't check or close out PR #{j['pr']}: {failed[n]}"))
+        elif n not in open_numbers and j["stage"] not in TERMINAL | WAITING:
+            other_rows.append(("skip", n, j["id"], j["stage"],
+                               f"issue is closed, unassigned or no longer labeled {LABELS['queue']}: "
+                               f"fix the issue, or reject the job with `job reject`"))
     # Jobs already in a running stage hold a slot whether or not an agent is on them.
     slots = CONCURRENCY - len(running(jobs.values()))
     rows = list(running_rows)
@@ -669,8 +704,8 @@ def cmd_feedback(job, text):
 
 
 def cmd_reject(job, text):
-    if job["stage"] not in WAITING:
-        die(f"{job['id']} is in {job['stage']}, not needs-info or needs-human")
+    if job["stage"] in TERMINAL:
+        die(f"{job['id']} is already {job['stage']}")
     if not text.strip():
         die("no reason on stdin")
     (job_dir(job["id"]) / "rejection.md").write_text(f"REJECTED\n\nBy @{operator()} while the job was {job['stage']}.\n\n{text.strip()}\n")
@@ -683,6 +718,8 @@ def cmd_answer(job, text):
         die(f"{job['id']} is in {job['stage']}, not needs-info")
     if not text.strip():
         die("no answer on stdin")
+    # The slot is checked before the comment, so a refusal posts nothing.
+    require_slot(job["id"])
     # No marker: this is a person's reply, and intake reads it as one.
     gh("issue", "comment", str(job["issue"]), "--body", text.strip())
     save(advance(sync(job), "intake"))
