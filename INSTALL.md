@@ -192,7 +192,9 @@ checkout when a session starts in a subfolder or a worktree.
 ```json
 { "permissions": {
     "deny": ["Bash(gh pr merge*)", "Bash(gh api *merge*)",
-             "Bash(git push * <base_branch>)", "Bash(git push *:<base_branch>)", "Bash(git push */<base_branch>)"],
+             "Bash(git push * <base_branch>)", "Bash(git push * <base_branch> *)",
+             "Bash(git push *:<base_branch>)", "Bash(git push *:<base_branch> *)",
+             "Bash(git push */<base_branch>)", "Bash(git push */<base_branch> *)"],
     "additionalDirectories": ["~/Documents/worktrees"] } }
 ```
 
@@ -217,6 +219,9 @@ bash:
     - { match: "git push * <base_branch>", approval: deny }
     - { match: "git push *:<base_branch>", approval: deny }
     - { match: "git push */<base_branch>", approval: deny }
+    - { match: "git push * <base_branch> *", approval: deny }
+    - { match: "git push *:<base_branch> *", approval: deny }
+    - { match: "git push */<base_branch> *", approval: deny }
 tools:
   approval:
     mcp__github_github_merge_pull_request: deny

@@ -217,7 +217,7 @@ thinking-level: high
 autoloadSkills: [ponytail-review]
 ```
 
-omp resolves a bare model name such as `opus` or `fable` to the newest matching model, so no version is pinned. Every omp wrapper sets `thinking-level: high`. Allowed frontmatter keys: `name`, `description`, `tools`, `model`, `skills` for Claude Code; `name`, `description`, `tools`, `model`, `thinking-level`, `autoloadSkills` for omp.
+omp resolves a bare model name by a fuzzy match, so no version is pinned. Checked on this machine: `opus` gives `claude-opus-5-5`, and `fable` gives `claude-fable-5-1`, not the newer 5-2. Every omp wrapper sets `thinking-level: high`. Allowed frontmatter keys: `name`, `description`, `tools`, `model`, `skills` for Claude Code; `name`, `description`, `tools`, `model`, `thinking-level`, `autoloadSkills` for omp.
 
 | Role | Model, both harnesses | Tools (Claude names) | Skills preloaded |
 |---|---|---|---|
@@ -237,7 +237,9 @@ Claude Code, merged into `.claude/settings.local.json` of the main checkout, in 
 ```json
 { "permissions": {
     "deny": ["Bash(gh pr merge*)", "Bash(gh api *merge*)",
-             "Bash(git push * <base_branch>)", "Bash(git push *:<base_branch>)", "Bash(git push */<base_branch>)"],
+             "Bash(git push * <base_branch>)", "Bash(git push * <base_branch> *)",
+             "Bash(git push *:<base_branch>)", "Bash(git push *:<base_branch> *)",
+             "Bash(git push */<base_branch>)", "Bash(git push */<base_branch> *)"],
     "additionalDirectories": ["~/Documents/worktrees"] } }
 ```
 
@@ -251,6 +253,9 @@ bash:
     - { match: "git push * <base_branch>", approval: deny }
     - { match: "git push *:<base_branch>", approval: deny }
     - { match: "git push */<base_branch>", approval: deny }
+    - { match: "git push * <base_branch> *", approval: deny }
+    - { match: "git push *:<base_branch> *", approval: deny }
+    - { match: "git push */<base_branch> *", approval: deny }
 tools:
   approval:
     mcp__github_github_merge_pull_request: deny
