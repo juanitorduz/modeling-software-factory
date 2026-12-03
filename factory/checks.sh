@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# The repo's checks. Exit 0 only when the branch is fit to review.
+# The repo's checks: set up the worktree, then run the repo's hooks on the
+# files the branch changed.
 #
-# The gate runs this script from the main checkout with the job's worktree as
-# the working directory. Keep it fast, deterministic and non-interactive: no
-# watch modes, no prompts, nothing that rewrites files.
+# factory/bin/gate runs this script from the main checkout with the job's
+# worktree as the working directory. It sets FACTORY_BASE to the base ref, for
+# example origin/main. Keep the script non-interactive.
 #
-# INSTALL.md replaces the line below with this project's real commands, e.g.:
+# No test command lives here. The gate runs pytest itself, on the test scope
+# in the job's spec. Hooks may rewrite files; the gate then fails and names them.
 #
-#   npm ci --prefer-offline
-#   npm run lint
-#   npm run typecheck
-#   npm test -- --run
-#   npm run build
+# INSTALL.md replaces the two commands below with this repo's own sync command
+# and hook runner (pre-commit or prek).
+: "${FACTORY_BASE:?run through factory/bin/gate}"
 set -euo pipefail
 
-echo "factory/checks.sh has no checks yet. Add this repo's test, lint, typecheck and build commands." >&2
-exit 1
+uv sync --frozen
+uv run pre-commit run --from-ref "$FACTORY_BASE" --to-ref HEAD
