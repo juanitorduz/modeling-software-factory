@@ -1,17 +1,31 @@
 # Modeling Software Factory
 
-A software factory that works through the GitHub issues of a Python modeling
-project. You label an issue and assign it to yourself. Agents decide whether it
-is worth building, write a spec, build it, check it with the repo's hooks and a
-scoped set of tests, and review it. Each reviewed job ends in a draft pull
-request. You read it, mark it ready and merge it. The factory never merges.
+A software factory that works through the GitHub issues of a modeling project.
+You label an issue and assign it to yourself. Agents decide whether it is worth
+building, write a spec, build it, check it with the repo's hooks and a scoped
+set of tests, and review it. Each reviewed job ends in a draft pull request.
+You read it, mark it ready and merge it. The factory never merges.
 
-It is for Python libraries and analysis repos where the math matters:
-probabilistic models, statistics, causal inference. One reviewer checks the
-modeling. The factory runs under Claude Code and under Oh My Pi (omp), from the
-same skill, role prompts and scripts.
+It was built for Python modeling projects: libraries and analysis repos where
+the math matters, such as probabilistic models, statistics and causal
+inference. One reviewer checks the modeling. The test command is a config
+value, so a project in another language works too. The factory runs under
+Claude Code and under Oh My Pi (omp), from the same skill, role prompts and
+scripts.
 
 This repository is the template. You install one factory per project.
+
+## Credits
+
+The ideas behind this factory, and its design, come from
+[Software Factory for Claude Code (v2)](https://github.com/zazencodes/zazencodes-season-3/tree/main/src/software-factory-claude-code-v2)
+by [ZazenCodes](https://zazencodes.com/): the issue queue, one orchestrator,
+one agent per role, scripts that own the state, a gate before any review, and
+an install that an agent follows from an
+[`INSTALL.md`](https://github.com/zazencodes/zazencodes-season-3/blob/main/src/software-factory-claude-code-v2/INSTALL.md).
+This repository is a modified copy of that work, adapted for modeling
+projects. What changed is listed under
+[License and attribution](#license-and-attribution).
 
 ## Install
 
@@ -50,7 +64,10 @@ GPLv3 files would end up inside your package.
 - `python3` 3.9 or later. The scripts use only the standard library.
 - `git`, and an authenticated [`gh`](https://cli.github.com/) that can push to
   the repo that takes your branches.
-- In the project: `pre-commit` or `prek` for the hooks, and pytest.
+- In the project: a hook runner, `pre-commit` or `prek`, and a test runner.
+  The factory was built for Python projects, so the default test command is
+  `uv run python -m pytest`. Set `test_command` in `factory/config.json` to
+  use another runner.
 
 ## The loop
 
@@ -67,7 +84,7 @@ spec-writer (opus) -> spec.md, with the test scope
 builder (opus) -> commits in the job's worktree; never pushes
         |            ^
         v            |
-gate (script) -FAIL--+   repo hooks on the changed files, pytest on the test scope
+gate (script) -FAIL--+   repo hooks on the changed files, the test command on the test scope
         |            |
         v PASS       |
 reviewers -CHANGES---+   code on every job; modeling and security when intake names them
@@ -90,9 +107,10 @@ most `max_rounds` rounds of build, gate and review (default 3).
 
 The gate never runs the full test suite. It runs `factory/checks.sh`, which
 sets up the worktree and runs the repo's hooks on the files the branch changed.
-Then it runs pytest on the lines under `## Test scope` in the job's spec. It
-fails when a protected path changed, when the scope is missing or too wide,
-when a test fails, or when the hooks leave the tree dirty.
+Then it runs the project's test command once for each line under
+`## Test scope` in the job's spec. It fails when a protected path changed,
+when the scope is missing or too wide, when a test fails, or when the hooks
+leave the tree dirty.
 
 Only `factory/bin/job` talks to GitHub for the factory. No agent pushes or
 runs `gh`.
@@ -195,14 +213,16 @@ back on its own. The watch has not yet run on a real job.
 .omp/agents/<role>.md             omp wrapper for each role
 factory/roles/<role>.md           the role prompts, shared by both harnesses
 factory/bin/job                   state machine; the only code that talks to GitHub
-factory/bin/gate                  protected paths, checks.sh, scoped pytest, timeout
+factory/bin/gate                  protected paths, checks.sh, scoped tests, timeout
 factory/checks.sh                 per project: set up the worktree, run the hooks
-factory/config.json               per project: remotes, labels, interpreter, limits, prices
+factory/config.json               per project: remotes, labels, test command, limits, prices
 factory/PROJECT.md                per project: what it is, setup, commands, hot spots
 factory/dashboard.html            the board
 factory/LICENSE                   the GPLv3 text that travels with the copied files
 factory/README.md                 a notice that names the paths the license covers
 tests/                            unit tests for the scripts and prompts, template only
+pyproject.toml  uv.lock           the uv environment for the tests, template only
+.github/workflows/ci.yml          runs the unit tests on pull requests, template only
 INSTALL.md                        instructions for the installing agent
 ```
 
@@ -223,6 +243,18 @@ other role on Opus.
 - Jobs cannot change the factory, the harness config, the CI config or the
   hook config. Those are `protected_paths`.
 - It opens real pull requests and runs on your plan. Read every pull request.
+
+## Development
+
+```bash
+uv run python -m unittest discover tests
+```
+
+This runs the unit tests of the two scripts and the prompts. The environment
+has no dependencies, because the scripts use only the standard library.
+`.python-version` pins 3.9, the oldest Python the scripts support.
+CI runs `uv run python -m unittest discover tests -v` on Python 3.9 and 3.13,
+for every pull request and for pushes to `main`.
 
 ## License and attribution
 
