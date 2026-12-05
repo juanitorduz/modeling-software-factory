@@ -148,7 +148,7 @@ class Sandbox:
             return self.user + "\n"
         if key == ("issue", "list"):
             assert opt("--assignee") in {None, "@me"}, a
-            return json.dumps([pick(i) for i in self.issues.values()
+            return json.dumps([pick(i) for i in sorted(self.issues.values(), key=lambda i: -i["number"])  # newest first
                                if i["state"] == "OPEN"
                                and opt("--label") in {lab["name"] for lab in i["labels"]} | {None}
                                and (opt("--assignee") is None or self.user in {x["login"] for x in i["assignees"]})])
@@ -951,27 +951,81 @@ class JobTest(unittest.TestCase):
         (d / "groomed.md").write_text("Weekly seasonality\n\nbody\n")
         refused("groom-publish", groom_id, msg="# <title>")
         f.groomed(groom_id)
-        f.ok("create", "3")  # /factory run took the issue while it was groomed
+        refused("create", "3", msg=f"issue #3 is being groomed (groom {groom_id})")  # /factory run waits for it
+        (d / "design.md").write_text("**STATUS: READY**\n")
+        refused("groom-publish", groom_id, msg="STATUS: READY")  # no review can be skipped by a broken first line
+        f.groomed(groom_id)
+
+        # A job that waited for its author when the groom started, and went back to intake since.
+        job_id = f.create(4)
+        f.intake(job_id, "NEEDS-INFO")
+        f.ok("advance", job_id, "needs-info")
+        other = f.ok("groom", "4").strip()
+        f.groomed(other)
+        f.ok("advance", job_id, "intake")
         mark = len(f.calls)
-        refused("groom-publish", groom_id, msg="has job 002-x")
+        refused("groom-publish", other, msg=f"has job {job_id}")
         self.assertEqual(f.cmds("gh", "issue", "edit", since=mark), [])
+
+    def test_groom_an_issue_whose_job_waits_for_its_author(self) -> None:
+        f = Sandbox(self)
+        job_id = f.create(5)
+        f.intake(job_id, "NEEDS-INFO")
+        f.ok("advance", job_id, "needs-info")
+        groom_id = f.ok("groom", "5").strip()
+        f.groomed(groom_id)
+        code, _, err = f.cli("answer", "5", stdin="Weekly.")
+        self.assertEqual(code, 1)
+        self.assertIn(f"being groomed (groom {groom_id})", err)  # intake would read the request being replaced
+        self.assertEqual(f.ok("groom-publish", groom_id).splitlines()[1],
+                         f"{job_id}: needs-info; send it back to intake with `job answer 5`")
+        self.assertEqual(f.issues[5]["title"], "Weekly seasonality")
+        f.ok("answer", "5", stdin="The description now holds the groomed request.")
+        self.assertEqual(f.state(job_id)["stage"], "intake")
+
+    def test_groom_answers_the_consolidators_open_questions(self) -> None:
+        f = Sandbox(self)
+        groom_id = f.ok("groom", stdin="Weekly seasonality\n").strip()
+        f.groomed(groom_id)
+        d = f.groom_dir(groom_id)
+        code, _, err = f.cli("groom-answer", groom_id, stdin="yes")
+        self.assertEqual(code, 1)
+        self.assertIn("no open questions", err)
+        (d / "groomed.md").write_text("# Weekly seasonality\n\n## Problem\nNo weekly term.\n\n"
+                                      "## Open questions\n1. Daily too?\n")
+        self.assertEqual(f.ok("groom-answer", groom_id, stdin="No, weekly only.\n").strip(), f"{groom_id}: answers-1.md")
+        # design.md and review.md stay, so the consolidator runs again, with the answers.
+        self.assertEqual(sorted(p.name for p in d.glob("*.md")),
+                         ["answers-1.md", "design.md", "groomed-1.md", "input.md", "review.md"])
+        # The user chose to publish with a question still open; later answers have nowhere to go.
+        (d / "groomed.md").write_text("# Weekly seasonality\n\n## Problem\nNo weekly term.\n\n"
+                                      "## Open questions\n2. Hourly too?\n")
+        f.ok("groom-publish", groom_id)
+        code, _, err = f.cli("groom-answer", groom_id, stdin="No.")
+        self.assertEqual(code, 1)
+        self.assertIn("already published", err)
 
     def test_groom_publish_again_after_a_lost_record_writes_nothing(self) -> None:
         f = Sandbox(self)
-        f.add_issue(5)
+        job_id = f.create(5)
+        f.intake(job_id, "NEEDS-INFO")
+        f.ok("advance", job_id, "needs-info")
         from_issue, from_prompt = f.ok("groom", "5").strip(), f.ok("groom", stdin="Monthly seasonality\n").strip()
         for groom_id in (from_issue, from_prompt):
             f.groomed(groom_id, title=groom_id)
-            url = f.ok("groom-publish", groom_id).split(": ", 1)[1].strip()
+            url = f.ok("groom-publish", groom_id).splitlines()[0].split(": ", 1)[1]
             # gh wrote the issue, then failed, so groom.json never got the URL.
             path = f.groom_dir(groom_id) / "groom.json"
             path.write_text(json.dumps({**json.loads(path.read_text()), "url": None}))
             if groom_id == from_issue:
-                f.ok("create", "5")  # the edit landed, and /factory run took the issue before the retry
+                f.ok("advance", job_id, "intake")  # the author replied before the retry: the job runs again
+            else:
+                f.add_issue(9)  # someone else's, newer, with the marker copied from the real one
+                f.issues[9]["body"] = f.issues[6]["body"]
             mark = len(f.calls)
             self.assertEqual(f.ok("groom-publish", groom_id).strip(), f"{groom_id}: {url}")
             self.assertEqual([c for c in f.cmds("gh", since=mark) if c[2] in {"create", "edit"}], [])
-        self.assertEqual(len(f.issues), 2)
+        self.assertEqual(sorted(f.issues), [5, 6, 9])
         self.assertEqual(f.issues[5]["body"].count("Original issue"), 1)
 
     def test_groom_publish_asks_before_a_same_title_issue(self) -> None:

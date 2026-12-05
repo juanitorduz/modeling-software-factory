@@ -199,6 +199,8 @@ Open <http://localhost:8000/dashboard.html>. Each job is a card with its issue
 and pull request, and a row of gate and review chips per round. Click a card to
 read every file the job wrote. Cost is the API-equivalent price of a job's
 agents, read from Claude Code's transcripts. Jobs run under omp show no cost.
+Grooms are not jobs, so their agents are counted neither here nor in
+`job summary`.
 
 ## Feeding the factory
 
@@ -218,8 +220,8 @@ groomer (fable) -> design.md; when only you can decide something, it asks:
 groom-reviewer (opus) -> review.md: an adversarial ponytail review of the design
         |
         v
-groom-consolidator (opus) -> groomed.md: the design with the review taken in
-        |
+groom-consolidator (opus) -> groomed.md: the design with the review taken in;
+        |                     a decision left open comes to you before it is published
         v
 factory/bin/job -> creates the issue from a prompt; rewrites the issue it groomed,
                    with the old body kept in a collapsed block

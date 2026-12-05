@@ -140,9 +140,10 @@ class GitHub:
         -------
         list[Issue]
             Up to 200 issues, newest first, each with ``number``, ``title``,
-            ``url`` and ``body``.
+            ``url``, ``body`` and ``author``.
         """
-        return self._gh_list("issue", "list", "--state", "open", "--limit", "200", "--json", "number,title,url,body")
+        return self._gh_list("issue", "list", "--state", "open", "--limit", "200",
+                             "--json", "number,title,url,body,author")
 
     def issue_state(self, number: int) -> str:
         """Return the state of an issue: ``OPEN`` or ``CLOSED``."""

@@ -290,9 +290,21 @@ is open, stays. Report the pruned grooms too.
 Grooming turns a rough request into an issue the factory can build. The
 `groomer` (Fable) designs it and asks the user what only they can decide, the
 `groom-reviewer` (Opus) attacks the design, and the `groom-consolidator`
-(Opus) writes the issue. `<input>` is an issue, as `<n>`, `#<n>` or its URL,
-or anything else, which is a prompt. A groom is not a job: it takes no
-concurrency slot and never adds the queue label.
+(Opus) writes the issue. A groom is not a job: it takes no concurrency slot
+and never adds the queue label. `<input>` is one of:
+
+- a groom id that names a folder in `<repo>/factory/jobs/grooms/`: resume
+  that groom at step 2;
+- an issue, as `<n>`, `#<n>` or its URL;
+- anything else: a prompt. First list the grooms that are not published (an
+  error means there are none):
+
+  ```bash
+  grep -l '"url": null' <repo>/factory/jobs/grooms/*/groom.json
+  ```
+
+  When there are any, show their ids and ask whether the request is one of
+  them; if it is, resume that one.
 
 1. **Start.** For an issue, run `factory/bin/job groom <n>`. For a prompt,
    pass the user's words verbatim on stdin:
@@ -304,9 +316,11 @@ concurrency slot and never adds the queue label.
    ```
 
    It prints the groom id. It refuses an issue that is closed or that a job is
-   working on: tell the user why. For an issue that already has a groom that
-   is not published, it prints that groom's id, so the same command resumes
-   it. Every prompt below starts with the groom's header, built from
+   working on: tell the user why. A job that waits in `needs-info` does not
+   stop it. For an issue that already has a groom that is not published, it
+   prints that groom's id, so the same command resumes it. While an issue has
+   such a groom, `job create` refuses it and `job queue` shows it as `wait`.
+   Every prompt below starts with the groom's header, built from
    `<repo>/factory/jobs/grooms/<id>/groom.json`:
 
    ```
@@ -320,8 +334,14 @@ concurrency slot and never adds the queue label.
    - `design.md` starts with `STATUS: QUESTIONS`: **grill the user**, below.
    - `design.md` starts with `STATUS: READY` and there is no `review.md`:
      spawn `groom-reviewer` with the header.
-   - no `groomed.md`: spawn `groom-consolidator` with the header.
-   - otherwise: **publish**, below.
+   - `design.md` starts with `STATUS: READY`, `review.md` exists and there is
+     no `groomed.md`: spawn `groom-consolidator` with the header.
+   - `design.md` starts with `STATUS: READY` and `groomed.md` exists:
+     **publish**, below.
+   - `design.md` starts with anything else: spawn a fresh `groomer` once, with
+     the header and that first line, and say that it must be
+     `STATUS: QUESTIONS` or `STATUS: READY`. If it happens again, stop and
+     tell the user.
 
 **Grill the user.** Read the `## Questions` section of `design.md` and show it
 to the user word for word; this is the one place you read past an agent's
@@ -338,19 +358,32 @@ EOF
 It saves `answers-<k>.md` and moves `design.md` to `design-<k>.md`. Spawn a
 fresh `groomer`; it reads every earlier round. Repeat until `design.md` says
 `STATUS: READY`. When the user wants to stop, stop: the groom waits in its
-folder.
+folder. While an issue's groom waits, `job create` and `job answer` refuse
+that issue. To drop the groom for good, the user deletes
+`<repo>/factory/jobs/grooms/<id>/` and runs
+`git worktree remove --force <worktree>`; print both for them.
 
-**Publish.** Run `factory/bin/job groom-publish <id>`. It refuses until
-`review.md` and `groomed.md` exist, and refuses an issue that a job started
-on in the meantime. For a prompt it creates the issue, with no label and no
-assignee. For an issue it replaces the title and the body, and keeps the old
-body in a collapsed "Original issue" block below the new one. Every body ends
-with a hidden `<!-- factory groom <id> <token> -->` line, where the token is
-random and lives in `groom.json`. When the issue it would write already has
-that line, an earlier publish got that far before it failed: it records that
+**Publish.** First read `groomed.md` for an `## Open questions` section: the
+consolidator writes one when a review finding is a decision only the user can
+make. When it has one, show that section to the user word for word and ask:
+answer them now, or publish with them open. Answers go to `groom-answer`
+exactly as above; it moves `groomed.md` to `groomed-<k>.md`, so spawn a fresh
+`groom-consolidator`, which reads them. Then check again.
+
+Run `factory/bin/job groom-publish <id>`. It refuses until `design.md` says
+`STATUS: READY` and `review.md` and `groomed.md` exist, and refuses an issue
+that a job started on in the meantime. For a prompt it creates the issue,
+with no label and no assignee. For an issue it replaces the title and the
+body, and keeps the old body in a collapsed "Original issue" block below the
+new one. Every body ends with a hidden `<!-- factory groom <id> <token> -->`
+line, where the token is random and lives in `groom.json`. When the issue it
+would write already has that line (for a prompt: an open issue the operator
+opened), an earlier publish got that far before it failed: it records that
 issue and writes nothing, so running it again makes no duplicate. Then it
-removes the groom's worktree and prints
-`<id>: <issue URL>`.
+removes the groom's worktree and prints `<id>: <issue URL>`. When the issue
+has a job waiting in `needs-info`, it prints a second line that says so:
+offer to send that job back to intake with `job answer <n>`, passing the
+user's own words, as in **An answer to a `needs-info` question** below.
 
 For a prompt it refuses when open issues have the same title, case and
 spacing aside, and lists them as `#<n> <url>`. Show the user that list and
@@ -372,9 +405,8 @@ gh issue edit <n> --add-label <queue label> --add-assignee @me
 
 Then they run **/factory run <n>**.
 
-**Resuming.** An issue's groom resumes with `/factory groom <n>`. A prompt's
-groom resumes with `/factory groom <id>`, where `<id>` names a folder in
-`<repo>/factory/jobs/grooms/`: skip `job groom` and go to step 2.
+**Resuming.** An issue's groom resumes with `/factory groom <n>`, a prompt's
+with `/factory groom <id>`.
 
 ## /factory <anything>
 
@@ -430,10 +462,12 @@ new feature, ask.
   **intake**. When no concurrency slot is free it refuses before it posts
   anything: tell the user, keep their answer, and run it again when the
   running job finishes.
-- **A new feature**: do **/factory groom** with their words as the prompt.
-  When they want it filed as it is, you don't create issues: read the queue
-  label from `labels.queue` in `config.json` and print this command for the
-  user to run, with the label filled in:
+- **A new feature**: ask once whether to groom it first (one Fable run, two
+  Opus runs, and a round of questions for each open decision) or to file it
+  as it is. To groom it, do **/factory groom** with their words as the
+  prompt. To file it, you don't create issues: read the queue label from
+  `labels.queue` in `config.json` and print this command for the user to
+  run, with the label filled in:
 
   ```bash
   gh issue create --label <queue label> --assignee @me

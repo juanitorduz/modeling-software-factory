@@ -23,7 +23,7 @@ from factorylib import shell
 from factorylib.context import Factory, LinkedWorktreeError, use_callers_environment
 from factorylib.github import GitHub, Issue, repo_slug
 from factorylib.issue import issue_md, quote, replied_since_question, write_issue_md
-from factorylib.jobs import Job, JobStore, first_line
+from factorylib.jobs import Job, JobStore, first_line, section
 from factorylib.shell import Refused, Run, require
 from factorylib.stages import TERMINAL, WAITING, Session, advance, git, now, require_slot, running, sync
 
@@ -113,8 +113,9 @@ def create(s: Session, number: str) -> None:
     Raises
     ------
     Refused
-        If the issue already has a job, no concurrency slot is free, the issue
-        is not open, lacks the queue label or is not assigned to the operator,
+        If the issue already has a job or a groom that is not published, no
+        concurrency slot is free, the issue is not open, lacks the queue label
+        or is not assigned to the operator,
         or if the base cannot be fetched or the worktree cannot be made. In
         the last two cases the job's empty folder stays, so the next try takes
         a new number.
@@ -123,6 +124,7 @@ def create(s: Session, number: str) -> None:
     existing = [j for j in store.all() if j["issue"] == int(number)]
     if existing:
         raise Refused(f"issue #{number} already has job {existing[0]['id']} ({existing[0]['stage']})")
+    require_not_groomed(s.factory, int(number))
     require_slot(s.factory, store, None)
     issue = s.github.fetch_issue(number)
     if issue["state"] != "OPEN":
@@ -159,7 +161,7 @@ def create(s: Session, number: str) -> None:
     print(job_id)
 
 
-def queue_rows(issues: list[Issue], jobs: dict[int, Job], failed: dict[int, str],
+def queue_rows(issues: list[Issue], jobs: dict[int, Job], failed: dict[int, str], grooming: dict[int, str],
                replied: Callable[[int], bool], concurrency: int, label: str) -> list[Row]:
     """Decide what ``/factory run`` should do with each issue and each job.
 
@@ -173,6 +175,9 @@ def queue_rows(issues: list[Issue], jobs: dict[int, Job], failed: dict[int, str]
     failed : dict[int, str]
         Per issue number, why the job's merged pull request could not be
         closed out. Such a job gets a ``skip`` row and no other.
+    grooming : dict[int, str]
+        Per issue number, its groom that is not published. Such an issue
+        with no job gets a ``wait`` row and takes no slot.
     replied : Callable[[int], bool]
         Tells whether the author or the operator answered the factory's last
         question on an issue. It is called only for a job in ``needs-info``.
@@ -198,10 +203,15 @@ def queue_rows(issues: list[Issue], jobs: dict[int, Job], failed: dict[int, str]
         j = jobs.get(n)
         if n in failed:
             continue
-        if not j:
+        if not j and n in grooming:
+            other_rows.append(("wait", n, "-", "-", f"being groomed: groom {grooming[n]}"))
+        elif not j:
             new_rows.append(("new", n, "-", "-", issue["title"]))
         elif j["stage"] == "needs-info":
-            if replied(n):
+            # A groom first: an answer would send the job to intake with the request the groom is replacing.
+            if n in grooming:
+                other_rows.append(("wait", n, j["id"], j["stage"], f"being groomed: groom {grooming[n]}"))
+            elif replied(n):
                 replied_rows.append(("resume", n, j["id"], j["stage"], "author replied"))
             else:
                 other_rows.append(("wait", n, j["id"], j["stage"], "waiting for the author"))
@@ -268,7 +278,7 @@ def queue(s: Session) -> None:
             except Refused as e:
                 failed[j["issue"]] = " ".join(str(e).split())
     issues = s.github.queued_issues(config["labels"]["queue"])
-    rows = queue_rows(issues, jobs, failed,
+    rows = queue_rows(issues, jobs, failed, open_grooms(s.factory),
                       lambda n: replied_since_question(s.github.fetch_issue(n), s.github.operator),
                       config["concurrency"], config["labels"]["queue"])
     for row in rows:
@@ -367,14 +377,15 @@ def answer(s: Session, job: Job, text: str) -> None:
     Raises
     ------
     Refused
-        If the job is not in ``needs-info``, the text is empty, or no
-        concurrency slot is free: nothing is posted in these cases. If the
-        comment cannot be posted. If `advance` refuses: the answer is on the
-        issue by then, so move the job with ``job advance <job> intake`` and
-        do not answer again.
+        If the job is not in ``needs-info``, its issue is being groomed, the
+        text is empty, or no concurrency slot is free: nothing is posted in
+        these cases. If the comment cannot be posted. If `advance` refuses:
+        the answer is on the issue by then, so move the job with
+        ``job advance <job> intake`` and do not answer again.
     """
     if job["stage"] != "needs-info":
         raise Refused(f"{job['id']} is in {job['stage']}, not needs-info")
+    require_not_groomed(s.factory, job["issue"])
     if not text.strip():
         raise Refused("no answer on stdin")
     # The slot is checked before the comment, so a refusal posts nothing.
@@ -434,7 +445,7 @@ def summary(factory: Factory, store: JobStore, args: list[str]) -> None:
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     for r in rows:
         print("  ".join(c.ljust(w) for c, w in zip(r, widths, strict=True)).rstrip())
-    print(f"total ${sum(j['cost_usd'] for j in jobs):.2f} (API-equivalent, factory agents only)")
+    print(f"total ${sum(j['cost_usd'] for j in jobs):.2f} (API-equivalent, jobs only; grooms are not counted)")
 
 
 def prune(s: Session) -> None:
@@ -518,14 +529,32 @@ def require_groomable(s: Session, issue: Issue) -> None:
     ------
     Refused
         If the issue is not open, or a job for it is in any stage but
-        ``merged`` or ``rejected``: grooming would change the request under
-        that job.
+        ``merged``, ``rejected`` and ``needs-info``: grooming would change the
+        request under that job. A job in ``needs-info`` waits for the request
+        to get clearer, and reads the issue again when it goes back to intake.
     """
     require(issue["state"] == "OPEN", f"issue #{issue['number']} is {issue['state'].lower()}")
     for j in s.store.all():
-        if j["issue"] == issue["number"] and j["stage"] not in TERMINAL:
+        if j["issue"] == issue["number"] and j["stage"] not in TERMINAL | {"needs-info"}:
             raise Refused(f"issue #{issue['number']} has job {j['id']} ({j['stage']}); "
                           f"groom an issue before it runs, or reject the job first")
+
+
+def open_grooms(factory: Factory) -> dict[int, str]:
+    """Return the grooms of issues that are not published yet, as ``{issue number: groom id}``."""
+    found = {}
+    for p in sorted((factory.jobs / "grooms").glob("*/groom.json")):
+        g = json.loads(p.read_text())
+        if g["issue"] and not g["url"]:
+            found[g["issue"]] = p.parent.name
+    return found
+
+
+def require_not_groomed(factory: Factory, number: int) -> None:
+    """Refuse an issue that has a groom that is not published: its request is about to change."""
+    groom_id = open_grooms(factory).get(number)
+    require(not groom_id, f"issue #{number} is being groomed (groom {groom_id}); publish the groom, "
+                          f"or delete factory/jobs/grooms/{groom_id} to drop it")
 
 
 def groom_worktree(factory: Factory, groom_id: str) -> Path:
@@ -589,11 +618,9 @@ def groom(s: Session, number: str | None, prompt: str) -> None:
     if number:
         issue = s.github.fetch_issue(number)
         require_groomable(s, issue)
-        for p in sorted(root.glob("*/groom.json")):
-            g = json.loads(p.read_text())
-            if g["issue"] == issue["number"] and not g["url"]:
-                print(g["id"])
-                return
+        if issue["number"] in (grooming := open_grooms(s.factory)):
+            print(grooming[issue["number"]])
+            return
         title, text = issue["title"], issue_md(issue, s.github.operator())
     else:
         require(prompt.strip(), "no prompt on stdin")
@@ -621,10 +648,12 @@ def groom(s: Session, number: str | None, prompt: str) -> None:
 
 
 def groom_answer(s: Session, groom_id: str, text: str) -> None:
-    """Save the operator's answers to the groomer's questions, for the next groomer.
+    """Save the operator's answers to the open questions of the groomer or of the consolidator.
 
-    Writes ``answers-<k>.md`` and moves ``design.md``, which holds the
-    questions, to ``design-<k>.md``.
+    Writes ``answers-<k>.md``. Then it moves the file that holds the
+    questions, so the agent that asked runs again: ``design.md`` that starts
+    with ``STATUS: QUESTIONS`` to ``design-<k>.md``, or else ``groomed.md``
+    with an ``## Open questions`` section to ``groomed-<k>.md``.
 
     Parameters
     ----------
@@ -638,22 +667,23 @@ def groom_answer(s: Session, groom_id: str, text: str) -> None:
     Raises
     ------
     Refused
-        If there is no such groom, its ``design.md`` does not start with
-        ``STATUS: QUESTIONS``, or the text is empty.
+        If there is no such groom, neither file holds open questions, or the
+        text is empty, or the groom is already published.
     """
-    d, _ = load_groom(s.factory, groom_id)
-    require(first_line(d / "design.md") == "STATUS: QUESTIONS",
-            f"{groom_id} has no open questions: design.md doesn't start with STATUS: QUESTIONS")
+    d, g = load_groom(s.factory, groom_id)
+    require(not g["url"], f"{groom_id} is already published: {g['url']}")
+    if first_line(d / "design.md") == "STATUS: QUESTIONS":
+        asked = "design"
+    elif (d / "groomed.md").exists() and section(d / "groomed.md", "Open questions"):
+        asked = "groomed"
+    else:
+        raise Refused(f"{groom_id} has no open questions: design.md doesn't start with STATUS: QUESTIONS, "
+                      f"and groomed.md has no ## Open questions")
     require(text.strip(), "no answers on stdin")
     k = len(list(d.glob("answers-*.md"))) + 1
     (d / f"answers-{k}.md").write_text(f"# Answers {k}\n\nFrom @{s.github.operator()}.\n\n{text.strip()}\n")
-    (d / "design.md").rename(d / f"design-{k}.md")
+    (d / f"{asked}.md").rename(d / f"{asked}-{k}.md")
     print(f"{groom_id}: answers-{k}.md")
-
-
-def groom_marker(groom_id: str, token: str) -> str:
-    """Return the hidden last line of every issue body a groom publishes: its id and its random token."""
-    return f"<!-- factory groom {groom_id} {token} -->"
 
 
 def groom_publish(s: Session, groom_id: str, target: str | None = None) -> None:
@@ -663,9 +693,11 @@ def groom_publish(s: Session, groom_id: str, target: str | None = None) -> None:
     grooming does not queue anything. A groom of an issue, or of a prompt
     merged into an issue, replaces that issue's title and body, and keeps the
     old body in a collapsed block below the new one. Every body it writes ends
-    with `groom_marker`. When the issue it would write already has that line,
-    an earlier call got that far and lost its record: it records that issue
-    and writes nothing. Prints ``<groom-id>: <issue URL>``.
+    with a hidden line that holds the groom's id and its random token. When
+    the issue it would write already has that line in an issue the operator
+    opened, an earlier call got that far and lost its record: it records that
+    issue and writes nothing. Prints ``<groom-id>: <issue URL>``, then, when
+    the issue has a job in ``needs-info``, a line that says so.
 
     Parameters
     ----------
@@ -683,9 +715,10 @@ def groom_publish(s: Session, groom_id: str, target: str | None = None) -> None:
     Raises
     ------
     Refused
-        If there is no such groom, it is already published, it has no
-        ``review.md``, its ``groomed.md`` does not start with a ``# <title>``
-        line followed by a body, `target` is given for a groom of an issue,
+        If there is no such groom, it is already published, its ``design.md``
+        does not start with ``STATUS: READY``, it has no ``review.md``, its
+        ``groomed.md`` does not start with a ``# <title>`` line followed by a
+        body, `target` is given for a groom of an issue,
         `require_groomable` refuses the issue to write, or a ``gh`` call
         fails. For a groom of a prompt with no `target`, if open issues have
         the groomed title, case and spacing aside: the message lists them for
@@ -693,12 +726,14 @@ def groom_publish(s: Session, groom_id: str, target: str | None = None) -> None:
     """
     d, g = load_groom(s.factory, groom_id)
     require(not g["url"], f"{groom_id} is already published: {g['url']}")
+    # The order of the steps: a design.md with a broken first line must not slip past the reviewer.
+    require(first_line(d / "design.md") == "STATUS: READY", f"{groom_id}: design.md doesn't start with STATUS: READY")
     require((d / "review.md").exists(), f"{groom_id} has no review.md; the groom-reviewer comes first")
     head, _, body = ((d / "groomed.md").read_text() if (d / "groomed.md").exists() else "").partition("\n")
     title, body = head.removeprefix("# ").strip(), body.strip()
     require(head.startswith("# ") and title and body, f"{groom_id}: groomed.md must start with a '# <title>' line, then the body")
     require(not (g["issue"] and target), f"{groom_id} grooms issue #{g['issue']} and publishes there; drop {target}")
-    marker = groom_marker(groom_id, g["token"])
+    marker = f"<!-- factory groom {groom_id} {g['token']} -->"
     number = g["issue"] or (int(target) if target and target != "new" else None)
     if number:
         issue = s.github.fetch_issue(number)
@@ -711,7 +746,8 @@ def groom_publish(s: Session, groom_id: str, target: str | None = None) -> None:
     else:
         # shortcut: compares with the 200 newest open issues; a same-title issue older than that is missed.
         issues = s.github.open_issues()
-        mine = [i for i in issues if marker in (i["body"] or "")]
+        # Only the operator's: once published, the marker is public and anyone can copy it.
+        mine = [i for i in issues if marker in (i["body"] or "") and i["author"]["login"] == s.github.operator()]
         same = [i for i in issues if " ".join(i["title"].casefold().split()) == " ".join(title.casefold().split())]
         if mine:
             g["url"] = mine[0]["url"]
@@ -727,6 +763,8 @@ def groom_publish(s: Session, groom_id: str, target: str | None = None) -> None:
     s.run(["git", "worktree", "remove", "--force", str(groom_worktree(s.factory, groom_id))],
           cwd=s.factory.repo, check=False)
     print(f"{groom_id}: {g['url']}")
+    if number and (waiting := [j["id"] for j in s.store.all() if j["issue"] == number and j["stage"] == "needs-info"]):
+        print(f"{waiting[0]}: needs-info; send it back to intake with `job answer {number}`")
 
 
 def main(argv: list[str], script: Path, run: Run = shell.run) -> None:
