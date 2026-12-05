@@ -23,6 +23,9 @@ MODEL_EFFORT = {
     "reviewer-code": ("opus", "high"),
     "reviewer-modeling": ("opus", "high"),
     "reviewer-security": ("opus", "high"),
+    "groomer": ("fable", "high"),
+    "groom-reviewer": ("opus", "high"),
+    "groom-consolidator": ("opus", "high"),
 }
 SKILLS = {
     "intake": [],
@@ -31,8 +34,11 @@ SKILLS = {
     "reviewer-code": ["ponytail-review"],
     "reviewer-modeling": ["ponytail-review"],
     "reviewer-security": ["ponytail-review"],
+    "groomer": ["grilling"],
+    "groom-reviewer": ["ponytail-review"],
+    "groom-consolidator": [],
 }
-# The Claude Code names; omp uses the same names in lower case. Intake has no shell.
+# The Claude Code names; omp uses the same names in lower case. Intake and the groom roles have no shell.
 TOOLS = {
     "intake": ["Read", "Grep", "Glob", "Write"],
     "spec-writer": ["Read", "Grep", "Glob", "Bash", "Write"],
@@ -40,6 +46,9 @@ TOOLS = {
     "reviewer-code": ["Read", "Grep", "Glob", "Bash", "Write"],
     "reviewer-modeling": ["Read", "Grep", "Glob", "Bash", "Write"],
     "reviewer-security": ["Read", "Grep", "Glob", "Bash", "Write"],
+    "groomer": ["Read", "Grep", "Glob", "Write"],
+    "groom-reviewer": ["Read", "Grep", "Glob", "Write"],
+    "groom-consolidator": ["Read", "Grep", "Glob", "Write"],
 }
 STALE = [
     "factory/bin/route", "approver", "Port:", "SendMessage", ".worktrees", "gh issue comment",

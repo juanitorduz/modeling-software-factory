@@ -129,14 +129,15 @@ runs `gh`.
 ```
 /factory run          work through the queue, `concurrency` jobs at a time; also resumes
 /factory run <n>      one issue now
-/factory prune        delete merged jobs: their folders, worktrees and local branches
+/factory prune        delete merged jobs and finished grooms: their folders, worktrees and local branches
+/factory groom <in>   groom an issue (<n>) or a prompt into an issue the factory can build
 /factory <anything>   talk to the factory: ask about jobs, give feedback, answer a question
 ```
 
-In Oh My Pi the same commands are `/skill:factory run`, `/skill:factory run <n>`,
-`/skill:factory prune` and `/skill:factory <anything>`. Start omp at the repo
-root, because it reads its permission rules only from the folder a session
-starts in.
+In Oh My Pi the same commands are `/skill:factory run`,
+`/skill:factory run <n>`, `/skill:factory prune`, `/skill:factory groom <in>`
+and `/skill:factory <anything>`. Start omp at the repo root, because it reads
+its permission rules only from the folder a session starts in.
 
 To change a draft pull request, tell the factory what you want with
 `/factory`. To drop a job that waits on you or on the issue's author, tell the
@@ -198,11 +199,49 @@ Open <http://localhost:8000/dashboard.html>. Each job is a card with its issue
 and pull request, and a row of gate and review chips per round. Click a card to
 read every file the job wrote. Cost is the API-equivalent price of a job's
 agents, read from Claude Code's transcripts. Jobs run under omp show no cost.
+Grooms are not jobs, so their agents are counted neither here nor in
+`job summary`.
 
 ## Feeding the factory
 
-The factory builds issues. It does not write them. These skills from
-mattpocock's skills produce and sort the issues it builds:
+`/factory groom` turns a rough request into an issue the factory can build.
+Give it an issue number to groom that issue, or a prompt to get a new one:
+
+```
+/factory groom 12
+/factory groom Add weekly seasonality to the trend model
+```
+
+```
+groomer (fable) -> design.md; when only you can decide something, it asks:
+        |          the questions come to you with a recommended answer each,
+        |          your reply goes to a fresh groomer, until nothing is open
+        v
+groom-reviewer (opus) -> review.md: an adversarial ponytail review of the design
+        |
+        v
+groom-consolidator (opus) -> groomed.md: the design with the review taken in;
+        |                     a decision left open comes to you before it is published
+        v
+factory/bin/job -> creates the issue from a prompt; rewrites the issue it groomed,
+                   with the old body kept in a collapsed block
+```
+
+The groomer reads the code in its own worktree of the base branch, like
+intake. A groom never adds the queue label, so nothing is built until you
+label the issue and assign it to yourself.
+
+Every body a groom writes ends with a hidden line holding the groom's id and
+a random token. So when a `gh` call fails after GitHub made the change,
+publishing again finds that issue and does not make a second one. When an
+open issue already has the groomed title, the factory asks you first: merge
+the groom into that issue, or create a new one.
+
+Each groom keeps its files in `factory/jobs/grooms/<id>/` until its issue is
+closed, by the merged pull request or by you; then `/factory prune` deletes
+them.
+
+These skills from mattpocock's skills also produce and sort issues:
 
 - `/grill-with-docs` questions a plan until it holds up.
 - `/to-spec` turns the result into a spec.
@@ -246,10 +285,12 @@ INSTALL.md                        instructions for the installing agent
 ```
 
 The roles are `intake`, `spec-writer`, `builder`, `reviewer-code`,
-`reviewer-modeling` and `reviewer-security`. Each runs on a fixed model and
-effort level, in both harnesses: intake on Fable at high effort, the
-spec-writer and the builder on Opus at extra-high effort, and the three
-reviewers on Opus at high effort.
+`reviewer-modeling` and `reviewer-security`, and for grooming `groomer`,
+`groom-reviewer` and `groom-consolidator`. Each runs on a fixed model and
+effort level, in both harnesses: intake and the groomer on Fable at high
+effort, the spec-writer and the builder on Opus at extra-high effort, and the
+three reviewers, the groom-reviewer and the groom-consolidator on Opus at high
+effort.
 
 ## Safety
 

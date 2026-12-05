@@ -29,10 +29,10 @@ class QueueRowsTest(unittest.TestCase):
         return number in self.answered
 
     def rows(self, issues: list[int], jobs: list[dict[str, Any]], concurrency: int = 1,
-             failed: dict[int, str] | None = None) -> list[Row]:
+             failed: dict[int, str] | None = None, grooming: dict[int, str] | None = None) -> list[Row]:
         """Call `queue_rows` with open issues given by number and jobs given as a list."""
         return queue_rows([{"number": n, "title": f"Issue {n}"} for n in issues], {j["issue"]: j for j in jobs},
-                          failed or {}, self.replied, concurrency, "factory")
+                          failed or {}, grooming or {}, self.replied, concurrency, "factory")
 
     def test_new_issues_start_in_number_order_until_the_slots_are_used(self) -> None:
         self.assertEqual(self.rows([3, 1, 2], [], concurrency=2), [
@@ -73,6 +73,18 @@ class QueueRowsTest(unittest.TestCase):
             ("skip", 3, "003-x", "rejected", "rejected; delete factory/jobs/003-x to retry"),
             ("skip", 4, "004-x", "merged", "merged"),
         ])
+        self.assertEqual(self.asked, [])
+
+    def test_an_issue_being_groomed_waits_and_takes_no_slot(self) -> None:
+        self.assertEqual(self.rows([1, 2], [], grooming={1: "003-x"}), [
+            ("new", 2, "-", "-", "Issue 2"),
+            ("wait", 1, "-", "-", "being groomed: groom 003-x"),
+        ])
+
+    def test_a_job_waiting_for_its_author_waits_while_its_issue_is_groomed(self) -> None:
+        self.answered = {1}
+        self.assertEqual(self.rows([1], [job(1, "needs-info")], grooming={1: "003-x"}),
+                         [("wait", 1, "001-x", "needs-info", "being groomed: groom 003-x")])
         self.assertEqual(self.asked, [])
 
     def test_a_running_job_whose_issue_left_the_queue_is_skipped_and_keeps_its_slot(self) -> None:
