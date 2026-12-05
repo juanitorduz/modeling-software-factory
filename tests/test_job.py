@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # The complete set of gh calls job may make (Contracts).
 GH_ALLOWED = {
     ("api", "user"),
-    ("issue", "list"), ("issue", "view"), ("issue", "comment"), ("issue", "edit"),
+    ("issue", "list"), ("issue", "view"), ("issue", "comment"), ("issue", "edit"), ("issue", "create"),
     ("pr", "list"), ("pr", "view"), ("pr", "create"), ("pr", "edit"), ("pr", "comment"), ("pr", "close"),
 }
 REMOTE_GIT = {"fetch", "push", "pull"}
@@ -165,7 +165,16 @@ class Sandbox:
             issue["labels"] = [lab for lab in issue["labels"] if lab["name"] not in gone]
             if opt("--add-label"):
                 issue["labels"].append({"name": opt("--add-label")})
+            issue["title"] = opt("--title") or issue["title"]
+            issue["body"] = opt("--body") or issue["body"]
             return ""
+        if key == ("issue", "create"):
+            n = max(self.issues, default=0) + 1
+            self.add_issue(n, arg("--title"), labels=tuple(filter(None, [opt("--label")])),
+                           assignees=tuple(filter(None, [opt("--assignee")])))
+            self.issues[n]["author"] = {"login": self.user}
+            self.issues[n]["body"] = arg("--body")
+            return self.issues[n]["url"] + "\n"
         if key == ("pr", "list"):
             return json.dumps([pick(p) for p in self.prs.values()
                                if p["head"] == opt("--head") and p["state"] == "OPEN"])
@@ -321,6 +330,17 @@ class Sandbox:
         self.issues[n]["state"] = "CLOSED"  # the PR says "Closes #n"
         self.ok("advance", job_id, "merged")
         return job_id
+
+    def groom_dir(self, groom_id: str) -> Path:
+        """Return a groom's folder."""
+        return self.repo / "factory" / "jobs" / "grooms" / groom_id
+
+    def groomed(self, groom_id: str) -> None:
+        """Write what the groomer, the groom-reviewer and the groom-consolidator write, ready to publish."""
+        d = self.groom_dir(groom_id)
+        (d / "design.md").write_text("STATUS: READY\n\n## Design\nA weekly term.\n")
+        (d / "review.md").write_text("VERDICT: PASS\n")
+        (d / "groomed.md").write_text("# Weekly seasonality\n\n## Problem\nNo weekly term.\n")
 
 
 class JobTest(unittest.TestCase):
@@ -854,6 +874,83 @@ class JobTest(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("git remote get-url origin", err)
         self.assertEqual(f.calls, [])
+
+    def test_groom_a_prompt_creates_an_issue_nobody_queued(self) -> None:
+        f = Sandbox(self)
+        groom_id = f.ok("groom", stdin="Add weekly seasonality\nto the model.\n").strip()
+        self.assertEqual(groom_id, "001-add-weekly-seasonality")
+        d = f.groom_dir(groom_id)
+        self.assertIn("> to the model.", (d / "input.md").read_text())
+        worktree = Path(json.loads((d / "groom.json").read_text())["worktree"])
+        self.assertEqual(sh("git", "status", "--porcelain", cwd=worktree), "")
+
+        (d / "design.md").write_text("STATUS: QUESTIONS\n\n## Questions\n1. Weekly only?\n")
+        self.assertEqual(f.ok("groom-answer", groom_id, stdin="yes\n").strip(), f"{groom_id}: answers-1.md")
+        self.assertFalse((d / "design.md").exists())
+        self.assertIn("1. Weekly only?", (d / "design-1.md").read_text())
+        self.assertIn("yes", (d / "answers-1.md").read_text())
+
+        f.groomed(groom_id)
+        out = f.ok("groom-publish", groom_id)
+        ((n, issue),) = f.issues.items()
+        self.assertEqual((issue["title"], issue["body"]), ("Weekly seasonality", "## Problem\nNo weekly term."))
+        self.assertEqual((f.labels(n), issue["assignees"]), (set(), []))
+        self.assertEqual(out.strip(), f"{groom_id}: {issue['url']}")
+        self.assertFalse(worktree.exists())
+
+        mark = len(f.calls)
+        code, _, err = f.cli("groom-publish", groom_id)
+        self.assertEqual(code, 1)
+        self.assertIn("already published", err)
+        self.assertEqual(f.cmds("gh", since=mark), [])
+        self.assertEqual(f.create(9), "001-x")  # a groom takes no job number
+
+    def test_groom_an_issue_rewrites_it_and_keeps_the_original(self) -> None:
+        f = Sandbox(self)
+        f.add_issue(5, "Seasonality pls")
+        groom_id = f.ok("groom", "5").strip()
+        self.assertEqual(f.ok("groom", "5").strip(), groom_id)  # resumes the open groom
+        self.assertIn("> Please add it.", (f.groom_dir(groom_id) / "input.md").read_text())
+        f.groomed(groom_id)
+        f.ok("groom-publish", groom_id)
+        issue = f.issues[5]
+        self.assertEqual(issue["title"], "Weekly seasonality")
+        self.assertTrue(issue["body"].startswith(
+            "## Problem\nNo weekly term.\n\n<details><summary>Original issue</summary>\n\nPlease add it.\n"))
+        self.assertEqual(f.labels(5), {"factory"})
+        self.assertNotEqual(f.ok("groom", "5").strip(), groom_id)  # a published groom is not resumed
+
+    def test_groom_refusals(self) -> None:
+        f = Sandbox(self)
+
+        def refused(*args: str, msg: str, stdin: str = "") -> None:
+            """Run a job command that must fail with `msg` on stderr."""
+            code, _, err = f.cli(*args, stdin=stdin)
+            self.assertEqual(code, 1, args)
+            self.assertIn(msg, err)
+
+        f.add_issue(1)
+        f.issues[1]["state"] = "CLOSED"
+        refused("groom", "1", msg="closed")
+        f.to_build(2)
+        refused("groom", "2", msg="has job 001-x")
+        refused("groom", stdin=" \n", msg="no prompt on stdin")
+        refused("groom-answer", "../x", stdin="yes", msg="no groom ../x")
+
+        f.add_issue(3)
+        groom_id = f.ok("groom", "3").strip()
+        d = f.groom_dir(groom_id)
+        (d / "design.md").write_text("STATUS: READY\n")
+        refused("groom-answer", groom_id, stdin="yes", msg="no open questions")
+        refused("groom-publish", groom_id, msg="review.md")
+        f.groomed(groom_id)
+        (d / "groomed.md").write_text("Weekly seasonality\n\nbody\n")
+        refused("groom-publish", groom_id, msg="# <title>")
+        f.groomed(groom_id)
+        f.ok("create", "3")  # /factory run took the issue while it was groomed
+        mark = len(f.calls)
+        refused("groom-publish", groom_id, msg="has job 002-x")
+        self.assertEqual(f.cmds("gh", "issue", "edit", since=mark), [])
 
 
 def first_line(path: Path) -> str:

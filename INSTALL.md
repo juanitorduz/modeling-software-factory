@@ -86,18 +86,27 @@ of the package `factory/factorylib/`, which holds the code behind
 .claude/agents/reviewer-code.md
 .claude/agents/reviewer-modeling.md
 .claude/agents/reviewer-security.md
+.claude/agents/groomer.md
+.claude/agents/groom-reviewer.md
+.claude/agents/groom-consolidator.md
 .omp/agents/intake.md
 .omp/agents/spec-writer.md
 .omp/agents/builder.md
 .omp/agents/reviewer-code.md
 .omp/agents/reviewer-modeling.md
 .omp/agents/reviewer-security.md
+.omp/agents/groomer.md
+.omp/agents/groom-reviewer.md
+.omp/agents/groom-consolidator.md
 factory/roles/intake.md
 factory/roles/spec-writer.md
 factory/roles/builder.md
 factory/roles/reviewer-code.md
 factory/roles/reviewer-modeling.md
 factory/roles/reviewer-security.md
+factory/roles/groomer.md
+factory/roles/groom-reviewer.md
+factory/roles/groom-consolidator.md
 factory/bin/job
 factory/bin/gate
 factory/dashboard.html
@@ -313,12 +322,18 @@ assigned to them. To rename a label later, see the README of the template.
 /.claude/agents/reviewer-code.md
 /.claude/agents/reviewer-modeling.md
 /.claude/agents/reviewer-security.md
+/.claude/agents/groomer.md
+/.claude/agents/groom-reviewer.md
+/.claude/agents/groom-consolidator.md
 /.omp/agents/intake.md
 /.omp/agents/spec-writer.md
 /.omp/agents/builder.md
 /.omp/agents/reviewer-code.md
 /.omp/agents/reviewer-modeling.md
 /.omp/agents/reviewer-security.md
+/.omp/agents/groomer.md
+/.omp/agents/groom-reviewer.md
+/.omp/agents/groom-consolidator.md
 /.omp/config.yml
 ```
 
@@ -411,6 +426,9 @@ Tell the user, in a few lines:
   Start with one or two small issues.
 - Claude Code: run `/factory run` in the project.
 - omp: start it at the repo root, then run `/skill:factory run`.
+- To turn a rough request into an issue first: `/factory groom <issue number>`
+  or `/factory groom <prompt>`. It asks the user what only they can decide,
+  and creates or rewrites the issue without queuing it.
 - Paseo: open an agent in the main checkout with Claude Code or omp as the
   provider and run the same command. When the Paseo tools are present, the
   orchestrator also watches each job's pull request.
@@ -422,8 +440,9 @@ Tell the user, in a few lines:
 - The rules from step 3 apply to every session in this repo. Under omp, seven
   GitHub MCP write tools now ask before they run, and so does `gh pr ready` in
   both harnesses.
-- Intake runs on Fable, once per issue. Depending on the plan, Fable can bill
-  to usage credits and not to the plan's included usage.
+- Intake runs on Fable, once per issue, and so does the groomer, once per
+  round of questions. Depending on the plan, Fable can bill to usage credits
+  and not to the plan's included usage.
 - Local mode: never build a release from this checkout. Build tools such as
   hatchling do not read `.git/info/exclude` and would pack the factory files.
 
