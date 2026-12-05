@@ -11,6 +11,7 @@ prints the reason and sets the exit code.
 import json
 import os
 import re
+import secrets
 import shutil
 import sys
 from collections.abc import Callable
@@ -46,10 +47,13 @@ Usage:
   job reject <job>               any unfinished job → rejected, with your reason (stdin) as rejection.md
   job sync <job>                 refresh reviews, gate and cost from the job's files
   job summary [<job>...]         table of jobs: issue, stage, PR, cost, time
-  job prune                      delete merged jobs: the folder and any local branch left; a job whose issue is still queued stays
+  job prune                      delete merged jobs, and grooms whose issue is closed; a job whose issue is still queued stays
   job groom [<issue>]            groom an open issue, or the prompt on stdin; prints the groom id, the open one if the issue has one
   job groom-answer <groom>       your answers (stdin) to the groomer's questions, as answers-<k>.md
-  job groom-publish <groom>      create the groomed issue, or rewrite the issue it came from; prints its URL
+  job groom-publish <groom> [<issue>|new]
+                                 create the groomed issue, or rewrite the issue it came from; prints its URL.
+                                 A prompt's groom refuses when an open issue has the same title: <issue> merges
+                                 the groom into that issue, new creates one anyway
 
 <job> is a job id (004-dark-mode) or an issue number (12). <groom> is a groom id (001-weekly-seasonality)."""
 
@@ -434,21 +438,25 @@ def summary(factory: Factory, store: JobStore, args: list[str]) -> None:
 
 
 def prune(s: Session) -> None:
-    """Delete every merged job whose issue is no longer queued: its folder, and its local branch if left.
+    """Delete every merged job whose issue is no longer queued, and every groom whose issue is closed.
 
     Prints one line per merged job: ``<id>: pruned``, or ``<id>: kept`` and
     why. The move to ``merged`` already removes the worktree and the branch;
     this deletes a branch that is left, then the folder with every file in
-    it. It reads the queue once and changes nothing on GitHub. Jobs in any
-    other stage stay, ``rejected`` too. The next job may reuse a pruned job's
-    number, because `create` numbers from the folders.
+    it. Jobs in any other stage stay, ``rejected`` too. The next job may reuse
+    a pruned job's number, because `create` numbers from the folders.
+
+    Then it deletes the folder of every published groom whose issue is
+    closed, by a merged pull request or by a person, and its worktree if one
+    is left, and prints ``groom <id>: pruned``. A groom that is not
+    published, or whose issue is open, stays. It changes nothing on GitHub.
 
     Parameters
     ----------
     s : Session
         Gives the jobs, the queue label from the config, the client that
-        lists the queued issues, and the function that starts git in the main
-        checkout.
+        lists the queued issues and reads issue states, and the function that
+        starts git in the main checkout.
 
     Raises
     ------
@@ -456,7 +464,8 @@ def prune(s: Session) -> None:
         If the issues cannot be listed. If a merged job's ``job.json`` names a
         branch that is not the job's, its worktree folder exists, or its
         branch cannot be deleted: that job and the ones after it stay, the
-        ones before it are pruned.
+        ones before it are pruned, and no groom is pruned. If the state of a
+        groom's issue cannot be read: that groom and the ones after it stay.
     """
     label = s.factory.config["labels"]["queue"]
     merged = [j for j in s.store.all() if j["stage"] == "merged"]
@@ -484,6 +493,15 @@ def prune(s: Session) -> None:
         require(not left, f"{j['id']}: can't delete the branch {j['branch']}: {deleted.stderr.strip()}")
         shutil.rmtree(s.store.job_dir(j["id"]))
         print(f"{j['id']}: pruned")
+    for p in sorted((s.factory.jobs / "grooms").glob("*/groom.json")):
+        m = re.search(r"/issues/(\d+)$", json.loads(p.read_text())["url"] or "")
+        if not m or s.github.issue_state(int(m.group(1))) != "CLOSED":
+            continue
+        # The path from the folder name, never from groom.json: an agent can write that file.
+        s.run(["git", "worktree", "remove", "--force", str(groom_worktree(s.factory, p.parent.name))],
+              cwd=s.factory.repo, check=False)
+        shutil.rmtree(p.parent)
+        print(f"groom {p.parent.name}: pruned")
 
 
 def require_groomable(s: Session, issue: Issue) -> None:
@@ -595,7 +613,9 @@ def groom(s: Session, number: str | None, prompt: str) -> None:
     worktree.parent.mkdir(parents=True, exist_ok=True)
     s.run(["git", "worktree", "add", "--detach", str(worktree), s.factory.base_ref], cwd=s.factory.repo)
     (d / "input.md").write_text(text)
-    g = {"id": groom_id, "issue": int(number) if number else None, "worktree": str(worktree), "url": None}
+    # The token makes groom_marker unguessable: anyone can write a groom id into an issue body.
+    g = {"id": groom_id, "issue": int(number) if number else None, "worktree": str(worktree), "url": None,
+         "token": secrets.token_hex(8)}
     (d / "groom.json").write_text(json.dumps(g, indent=2) + "\n")
     print(groom_id)
 
@@ -631,13 +651,21 @@ def groom_answer(s: Session, groom_id: str, text: str) -> None:
     print(f"{groom_id}: answers-{k}.md")
 
 
-def groom_publish(s: Session, groom_id: str) -> None:
+def groom_marker(groom_id: str, token: str) -> str:
+    """Return the hidden last line of every issue body a groom publishes: its id and its random token."""
+    return f"<!-- factory groom {groom_id} {token} -->"
+
+
+def groom_publish(s: Session, groom_id: str, target: str | None = None) -> None:
     """Put a groomed issue on GitHub, then remove the groom's worktree.
 
     A groom of a prompt creates a new issue with no label and no assignee:
-    grooming does not queue anything. A groom of an issue replaces its title
-    and body, and keeps the old body in a collapsed block below the new one.
-    Prints ``<groom-id>: <issue URL>``.
+    grooming does not queue anything. A groom of an issue, or of a prompt
+    merged into an issue, replaces that issue's title and body, and keeps the
+    old body in a collapsed block below the new one. Every body it writes ends
+    with `groom_marker`. When the issue it would write already has that line,
+    an earlier call got that far and lost its record: it records that issue
+    and writes nothing. Prints ``<groom-id>: <issue URL>``.
 
     Parameters
     ----------
@@ -646,14 +674,22 @@ def groom_publish(s: Session, groom_id: str) -> None:
         the function that starts git in the main checkout.
     groom_id : str
         The groom to publish.
+    target : str or None
+        For a groom of a prompt only: an issue number, as digits, to merge the
+        groom into, or ``new`` to create an issue even when an open issue has
+        the same title. None: create one only when no open issue has that
+        title.
 
     Raises
     ------
     Refused
         If there is no such groom, it is already published, it has no
         ``review.md``, its ``groomed.md`` does not start with a ``# <title>``
-        line followed by a body, `require_groomable` refuses its issue, or a
-        ``gh`` call fails.
+        line followed by a body, `target` is given for a groom of an issue,
+        `require_groomable` refuses the issue to write, or a ``gh`` call
+        fails. For a groom of a prompt with no `target`, if open issues have
+        the groomed title, case and spacing aside: the message lists them for
+        the user to choose.
     """
     d, g = load_groom(s.factory, groom_id)
     require(not g["url"], f"{groom_id} is already published: {g['url']}")
@@ -661,15 +697,31 @@ def groom_publish(s: Session, groom_id: str) -> None:
     head, _, body = ((d / "groomed.md").read_text() if (d / "groomed.md").exists() else "").partition("\n")
     title, body = head.removeprefix("# ").strip(), body.strip()
     require(head.startswith("# ") and title and body, f"{groom_id}: groomed.md must start with a '# <title>' line, then the body")
-    if g["issue"]:
-        issue = s.github.fetch_issue(g["issue"])
-        require_groomable(s, issue)
-        original = (issue["body"] or "").strip() or "(empty)"
-        s.github.edit_issue(issue["number"], title, f"{body}\n\n<details><summary>Original issue</summary>\n\n"
-                                                    f"{original}\n\n</details>\n")
+    require(not (g["issue"] and target), f"{groom_id} grooms issue #{g['issue']} and publishes there; drop {target}")
+    marker = groom_marker(groom_id, g["token"])
+    number = g["issue"] or (int(target) if target and target != "new" else None)
+    if number:
+        issue = s.github.fetch_issue(number)
+        if marker not in (issue["body"] or ""):
+            require_groomable(s, issue)
+            original = (issue["body"] or "").strip() or "(empty)"
+            s.github.edit_issue(number, title, f"{body}\n\n<details><summary>Original issue</summary>\n\n"
+                                               f"{original}\n\n</details>\n\n{marker}\n")
         g["url"] = issue["url"]
     else:
-        g["url"] = s.github.create_issue(title, body)
+        # shortcut: compares with the 200 newest open issues; a same-title issue older than that is missed.
+        issues = s.github.open_issues()
+        mine = [i for i in issues if marker in (i["body"] or "")]
+        same = [i for i in issues if " ".join(i["title"].casefold().split()) == " ".join(title.casefold().split())]
+        if mine:
+            g["url"] = mine[0]["url"]
+        elif same and target != "new":
+            # Numbers and URLs only: the titles are anyone's text.
+            raise Refused(f"{groom_id}: open issues have the title of groomed.md: "
+                          f"{', '.join(f'#{i["number"]} {i["url"]}' for i in same)}. Ask the user, then publish "
+                          f"again with the number of the issue to merge the groom into, or with `new` to create one")
+        else:
+            g["url"] = s.github.create_issue(title, f"{body}\n\n{marker}\n")
     (d / "groom.json").write_text(json.dumps(g, indent=2) + "\n")
     # From the id, never from groom.json: an agent can write that file, and --force discards changes.
     s.run(["git", "worktree", "remove", "--force", str(groom_worktree(s.factory, groom_id))],
@@ -747,8 +799,8 @@ def main(argv: list[str], script: Path, run: Run = shell.run) -> None:
                 groom(s, args[0] if args else None, "" if args else sys.stdin.read())
             elif cmd == "groom-answer" and len(args) == 1:
                 groom_answer(s, args[0], sys.stdin.read())
-            elif cmd == "groom-publish" and len(args) == 1:
-                groom_publish(s, args[0])
+            elif cmd == "groom-publish" and len(args) in (1, 2) and all(a.isdigit() or a == "new" for a in args[1:]):
+                groom_publish(s, args[0], args[1] if len(args) == 2 else None)
             else:
                 die(f"bad arguments: {' '.join(argv)}\n\n{USAGE}")
         except Refused as e:

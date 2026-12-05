@@ -22,7 +22,7 @@ differ, it names both.
 ```
 /factory run          drain the queue: every open queued issue, `concurrency` at a time; also resumes
 /factory run <n>      run one issue now
-/factory prune        delete merged jobs: their folders, worktrees and local branches
+/factory prune        delete merged jobs and finished grooms: their folders, worktrees and local branches
 /factory groom <in>   groom an issue (<n>) or a prompt (anything else) into an issue the factory can build
 /factory <anything>   talk to the factory: ask about jobs, give feedback, file a feature
 ```
@@ -280,6 +280,11 @@ Report the pruned and the kept ids. The next job may reuse a pruned job's
 number, and a pruned job's issue runs again as a new job when someone reopens
 it with the queue label still on it.
 
+Then it deletes every published groom whose issue is closed, by a merged PR
+or by a person: the folder in `factory/jobs/grooms/` and any worktree left,
+and prints `groom <id>: pruned`. A groom that is not published, or whose issue
+is open, stays. Report the pruned grooms too.
+
 ## /factory groom <input>
 
 Grooming turns a rough request into an issue the factory can build. The
@@ -339,11 +344,27 @@ folder.
 `review.md` and `groomed.md` exist, and refuses an issue that a job started
 on in the meantime. For a prompt it creates the issue, with no label and no
 assignee. For an issue it replaces the title and the body, and keeps the old
-body in a collapsed "Original issue" block below the new one. Then it removes
-the groom's worktree and prints `<id>: <issue URL>`. Report the URL, and that
-the issue is not queued. To build it, the user adds the queue label and
-assigns it to themselves; print the command with the label from
-`labels.queue` in `config.json` filled in:
+body in a collapsed "Original issue" block below the new one. Every body ends
+with a hidden `<!-- factory groom <id> <token> -->` line, where the token is
+random and lives in `groom.json`. When the issue it would write already has
+that line, an earlier publish got that far before it failed: it records that
+issue and writes nothing, so running it again makes no duplicate. Then it
+removes the groom's worktree and prints
+`<id>: <issue URL>`.
+
+For a prompt it refuses when open issues have the same title, case and
+spacing aside, and lists them as `#<n> <url>`. Show the user that list and
+ask: merge the groom into one of them, or create a new issue anyway. Never
+choose for them. Then run it again with their choice:
+
+```bash
+factory/bin/job groom-publish <id> <n>     # merge: <n> gets the groomed title and body, its old body kept below
+factory/bin/job groom-publish <id> new     # a new issue anyway
+```
+
+Report the URL, and that the issue is not queued. To build it, the user adds
+the queue label and assigns it to themselves; print the command with the
+label from `labels.queue` in `config.json` filled in:
 
 ```bash
 gh issue edit <n> --add-label <queue label> --add-assignee @me

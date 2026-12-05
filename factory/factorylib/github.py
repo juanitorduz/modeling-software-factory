@@ -133,6 +133,21 @@ class GitHub:
         return self._gh_list("issue", "list", "--label", label, "--assignee", "@me", "--state", "open",
                              "--limit", "200", "--json", "number,title")
 
+    def open_issues(self) -> list[Issue]:
+        """List the newest open issues, with no filter, so without GitHub's search index and its delay.
+
+        Returns
+        -------
+        list[Issue]
+            Up to 200 issues, newest first, each with ``number``, ``title``,
+            ``url`` and ``body``.
+        """
+        return self._gh_list("issue", "list", "--state", "open", "--limit", "200", "--json", "number,title,url,body")
+
+    def issue_state(self, number: int) -> str:
+        """Return the state of an issue: ``OPEN`` or ``CLOSED``."""
+        return self._gh_json("issue", "view", str(number), "--json", "state")["state"]
+
     def comment(self, kind: str, number: int, body: str) -> None:
         """Post a factory comment, marked with `MARKER`.
 

@@ -147,11 +147,11 @@ class Sandbox:
         if key == ("api", "user"):
             return self.user + "\n"
         if key == ("issue", "list"):
-            assert opt("--assignee") == "@me", a
+            assert opt("--assignee") in {None, "@me"}, a
             return json.dumps([pick(i) for i in self.issues.values()
                                if i["state"] == "OPEN"
-                               and opt("--label") in {lab["name"] for lab in i["labels"]}
-                               and self.user in {x["login"] for x in i["assignees"]}])
+                               and opt("--label") in {lab["name"] for lab in i["labels"]} | {None}
+                               and (opt("--assignee") is None or self.user in {x["login"] for x in i["assignees"]})])
         if key == ("issue", "view"):
             return json.dumps(pick(self.issues[int(a[2])]))
         if key == ("issue", "comment"):
@@ -335,12 +335,12 @@ class Sandbox:
         """Return a groom's folder."""
         return self.repo / "factory" / "jobs" / "grooms" / groom_id
 
-    def groomed(self, groom_id: str) -> None:
+    def groomed(self, groom_id: str, title: str = "Weekly seasonality") -> None:
         """Write what the groomer, the groom-reviewer and the groom-consolidator write, ready to publish."""
         d = self.groom_dir(groom_id)
         (d / "design.md").write_text("STATUS: READY\n\n## Design\nA weekly term.\n")
         (d / "review.md").write_text("VERDICT: PASS\n")
-        (d / "groomed.md").write_text("# Weekly seasonality\n\n## Problem\nNo weekly term.\n")
+        (d / "groomed.md").write_text(f"# {title}\n\n## Problem\nNo weekly term.\n")
 
 
 class JobTest(unittest.TestCase):
@@ -893,7 +893,9 @@ class JobTest(unittest.TestCase):
         f.groomed(groom_id)
         out = f.ok("groom-publish", groom_id)
         ((n, issue),) = f.issues.items()
-        self.assertEqual((issue["title"], issue["body"]), ("Weekly seasonality", "## Problem\nNo weekly term."))
+        token = json.loads((d / "groom.json").read_text())["token"]
+        self.assertEqual((issue["title"], issue["body"]), ("Weekly seasonality",
+                         f"## Problem\nNo weekly term.\n\n<!-- factory groom {groom_id} {token} -->\n"))
         self.assertEqual((f.labels(n), issue["assignees"]), (set(), []))
         self.assertEqual(out.strip(), f"{groom_id}: {issue['url']}")
         self.assertFalse(worktree.exists())
@@ -912,6 +914,8 @@ class JobTest(unittest.TestCase):
         self.assertEqual(f.ok("groom", "5").strip(), groom_id)  # resumes the open groom
         self.assertIn("> Please add it.", (f.groom_dir(groom_id) / "input.md").read_text())
         f.groomed(groom_id)
+        # A marker without the groom's token is anyone's text: the publish still writes.
+        f.issues[5]["body"] = f"Please add it.\n<!-- factory groom {groom_id} -->"
         f.ok("groom-publish", groom_id)
         issue = f.issues[5]
         self.assertEqual(issue["title"], "Weekly seasonality")
@@ -951,6 +955,69 @@ class JobTest(unittest.TestCase):
         mark = len(f.calls)
         refused("groom-publish", groom_id, msg="has job 002-x")
         self.assertEqual(f.cmds("gh", "issue", "edit", since=mark), [])
+
+    def test_groom_publish_again_after_a_lost_record_writes_nothing(self) -> None:
+        f = Sandbox(self)
+        f.add_issue(5)
+        from_issue, from_prompt = f.ok("groom", "5").strip(), f.ok("groom", stdin="Monthly seasonality\n").strip()
+        for groom_id in (from_issue, from_prompt):
+            f.groomed(groom_id, title=groom_id)
+            url = f.ok("groom-publish", groom_id).split(": ", 1)[1].strip()
+            # gh wrote the issue, then failed, so groom.json never got the URL.
+            path = f.groom_dir(groom_id) / "groom.json"
+            path.write_text(json.dumps({**json.loads(path.read_text()), "url": None}))
+            if groom_id == from_issue:
+                f.ok("create", "5")  # the edit landed, and /factory run took the issue before the retry
+            mark = len(f.calls)
+            self.assertEqual(f.ok("groom-publish", groom_id).strip(), f"{groom_id}: {url}")
+            self.assertEqual([c for c in f.cmds("gh", since=mark) if c[2] in {"create", "edit"}], [])
+        self.assertEqual(len(f.issues), 2)
+        self.assertEqual(f.issues[5]["body"].count("Original issue"), 1)
+
+    def test_groom_publish_asks_before_a_same_title_issue(self) -> None:
+        f = Sandbox(self)
+        f.add_issue(7, "weekly  Seasonality", labels=(), assignees=())  # someone else's
+        merged = f.ok("groom", stdin="Weekly seasonality\n").strip()
+        f.groomed(merged)
+        mark = len(f.calls)
+        code, _, err = f.cli("groom-publish", merged)
+        self.assertEqual(code, 1)
+        self.assertIn("#7 https://github.com/o/r/issues/7", err)
+        self.assertNotIn("weekly  Seasonality", err)  # titles are anyone's text
+        self.assertEqual(f.cmds("gh", "issue", "create", since=mark), [])
+
+        self.assertEqual(f.ok("groom-publish", merged, "7").strip(), f"{merged}: https://github.com/o/r/issues/7")
+        self.assertEqual(f.issues[7]["title"], "Weekly seasonality")
+        self.assertIn("<details><summary>Original issue</summary>\n\nPlease add it.", f.issues[7]["body"])
+
+        anyway = f.ok("groom", stdin="Weekly seasonality, again\n").strip()
+        f.groomed(anyway)
+        f.ok("groom-publish", anyway, "new")
+        self.assertEqual(len(f.issues), 2)
+
+        from_issue = f.ok("groom", "7").strip()
+        f.groomed(from_issue)
+        code, _, err = f.cli("groom-publish", from_issue, "new")
+        self.assertEqual(code, 1)
+        self.assertIn("publishes there", err)
+
+    def test_prune_deletes_grooms_whose_issue_is_closed(self) -> None:
+        f = Sandbox(self)
+        done, still_open = (f.ok("groom", stdin=f"{t}\n").strip() for t in ("Alpha", "Beta"))
+        for groom_id in (done, still_open):
+            f.groomed(groom_id, title=groom_id)
+            f.ok("groom-publish", groom_id)
+        unpublished = f.ok("groom", stdin="Gamma\n").strip()
+        worktree = Path(json.loads((f.groom_dir(unpublished) / "groom.json").read_text())["worktree"])
+        self.assertEqual(f.ok("prune"), "")
+
+        f.issues[1]["state"] = "CLOSED"  # built, and the merged PR closed it
+        mark = len(f.calls)
+        self.assertEqual(f.ok("prune"), f"groom {done}: pruned\n")
+        self.assertEqual({tuple(c[1:3]) for c in f.cmds("gh", since=mark)}, {("issue", "view")})  # reads only
+        self.assertEqual(sorted(p.name for p in (f.repo / "factory" / "jobs" / "grooms").iterdir()),
+                         [still_open, unpublished])
+        self.assertTrue(worktree.exists())
 
 
 def first_line(path: Path) -> str:

@@ -129,7 +129,7 @@ runs `gh`.
 ```
 /factory run          work through the queue, `concurrency` jobs at a time; also resumes
 /factory run <n>      one issue now
-/factory prune        delete merged jobs: their folders, worktrees and local branches
+/factory prune        delete merged jobs and finished grooms: their folders, worktrees and local branches
 /factory groom <in>   groom an issue (<n>) or a prompt into an issue the factory can build
 /factory <anything>   talk to the factory: ask about jobs, give feedback, answer a question
 ```
@@ -227,8 +227,17 @@ factory/bin/job -> creates the issue from a prompt; rewrites the issue it groome
 
 The groomer reads the code in its own worktree of the base branch, like
 intake. A groom never adds the queue label, so nothing is built until you
-label the issue and assign it to yourself. Each groom keeps its files in
-`factory/jobs/grooms/<id>/`.
+label the issue and assign it to yourself.
+
+Every body a groom writes ends with a hidden line holding the groom's id and
+a random token. So when a `gh` call fails after GitHub made the change,
+publishing again finds that issue and does not make a second one. When an
+open issue already has the groomed title, the factory asks you first: merge
+the groom into that issue, or create a new one.
+
+Each groom keeps its files in `factory/jobs/grooms/<id>/` until its issue is
+closed, by the merged pull request or by you; then `/factory prune` deletes
+them.
 
 These skills from mattpocock's skills also produce and sort issues:
 
