@@ -58,6 +58,11 @@ loaded with you. Follow it.
 - **Test scope**: the spec's `## Test scope` covers the changed behaviour. The
   gate ran only those lines, so a changed behaviour whose tests sit outside
   the scope was never tested. That is a Must fix.
+- **Model check**: when the project has one (`model_check_command` in
+  `<main checkout>/factory/config.json`), no code on the branch reads
+  `FACTORY_VERDICT` or writes the verdict, and the branch reads the files the
+  check is judged by only through the project's own loader. Either one is a
+  Must fix.
 - **Commits**: short one-line messages and nothing stray committed. Trailers
   and attribution (`Co-Authored-By` and the like) are the builder's, not
   yours: never compare them with your own session's attribution or ask for

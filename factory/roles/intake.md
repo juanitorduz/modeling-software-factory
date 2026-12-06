@@ -31,7 +31,9 @@ that, scoped so it can land as one small pull request.
   code makes the sensible reading obvious, accept that reading and say so.
   Accept only a scope whose tests run in minutes: the gate runs the tests the
   spec names, never the full suite. Cut a scope that needs hours of model
-  fitting down to a slice that a few test files cover.
+  fitting down to a slice that a few test files cover. When the project has a
+  model check (`model_check_command` in config.json), it runs on every round
+  inside the same deadline, so the same limit holds for it.
 - **NEEDS-INFO** when a decision only the author can make blocks the work, and
   the code doesn't answer it. Ask the fewest questions that unblock it, each
   answerable in a line.

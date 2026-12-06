@@ -41,6 +41,10 @@ sub-agents, so skip the parts of the skill that do.
 - Design only what was asked. When it is too big for one pull request, design
   a first slice that is useful on its own and put the rest under Out of
   scope.
+- When the request is for a model or a change to one, the design names the
+  prediction task, the primary metric with its direction, the baseline, and
+  for a causal question the estimand. Where `PROJECT.md` and the code settle
+  none of these, it is a decision for the user.
 
 ## Write design.md
 

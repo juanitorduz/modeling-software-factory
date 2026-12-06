@@ -164,6 +164,9 @@ chmod +x factory/checks.sh
 - A project that is not Python: set `test_command` to its runner,
   `scope_flags` to that runner's filter options or `[]`, `code_patterns` to
   its source files, and `package` to `null`.
+- `model_check_command` and `model_check_skip`: leave them `null` and `[]`
+  unless the user wants the gate to judge the project's models. "The model
+  check" below says how to set them.
 - `checks_timeout_seconds`: one deadline for the whole gate. Keep it at 3400
   or less, because omp stops a shell call at 3600 seconds. The gate runs in the
   foreground of one shell call, so step 3 sets Claude Code's ceiling from this
@@ -196,6 +199,88 @@ gate runs `test_command` itself, on the test scope in the job's spec. Hooks that
 rewrite files are fine. The gate fails when they leave the tree dirty and
 names the files for the builder.
 
+**The model check.** Optional. Ask the user whether the gate should judge the
+project's models as well as its code, and for the command that does it. The
+factory computes no check and knows no modeling library. The command is the
+project's own.
+
+- `model_check_command`: the gate runs it in the job's worktree after the
+  scoped tests. It gets two variables: `FACTORY_BASE`, the base ref, and
+  `FACTORY_VERDICT`, a path that does not exist yet. It writes its verdict to
+  that path and exits 0. A non-zero exit means it could not evaluate the
+  model. Only the verdict says pass or fail.
+- The verdict is JSON:
+
+  ```json
+  {"checks": [
+    {"name": "fit_converged", "required": true, "status": "pass", "value": 1.01, "threshold": 1.05},
+    {"name": "beats_naive", "required": true, "status": "pass", "value": 0.42, "threshold": 0.55},
+    {"name": "not_worse_than_base", "required": false, "status": "fail", "value": 0.42, "threshold": 0.41}
+  ]}
+  ```
+
+  `checks` holds at least one check. `name` is 1 to 64 letters, digits, `_`,
+  `.` or `-`. `required` is `true` or `false`. `status` is `"pass"` or
+  `"fail"`. `value` and `threshold` are optional finite numbers. The gate
+  fails on a required check that failed, on a verdict that is missing or does
+  not have this form, and on a non-zero exit. A failed optional check is
+  reported and does not fail the gate. The gate reads nothing else from the
+  verdict. It copies the checks into `checks.md`, the log and the pull
+  request.
+- `model_check_skip`: fnmatch patterns, for example `["docs/*", "*.md"]`. The
+  gate skips the command only when every file the branch changed matches one.
+  With `[]` the command runs on every job. List only files that cannot change
+  a model: a pattern that is too wide lets a model change through unchecked.
+- The command may write only to `$FACTORY_VERDICT`, to a temporary folder and
+  to paths git ignores. Any other file leaves the tree dirty and fails the job.
+- Time: the check shares `checks_timeout_seconds` with the hooks and the
+  tests, and it runs at least twice per round, once when the builder runs the
+  gate and once when the factory does. A check that cannot finish in that time
+  needs a smaller validation set or fewer folds: the deadline cannot go above
+  3400 seconds.
+
+Put what a job is judged by in one folder: the check script, the split, the
+eval config, the metric code, the adapter from the library's output to the
+verdict, and the validation data. The folder is tracked, sits outside
+`factory/`, and goes in `protected_paths`. A job then cannot change its judge.
+A model that needs a new data column or a change to the loader touches that
+folder, so a person lands that change first. Intake rejects an issue whose
+scope is a protected file and says so. Do not change the folder while a job is
+open: the job is judged by the copy on its branch.
+
+Tell the user what this protection does not do:
+
+- It stops edits to the judge. It does not stop a hostile branch: the model
+  code runs inside the check and could write the verdict itself. The code
+  reviewer looks for that.
+- The validation score is selected on. The builder can read the validation
+  data and run the check as often as it likes, and every model is compared on
+  the same split. Keep the final holdout outside the repo. A person runs it,
+  and it is unselected only the first time someone reads it.
+
+What to mark `required`:
+
+- Checks that say the model is sound can be required: the fit converged, the
+  model beats a naive baseline by a margin.
+- A comparison with the previous model is better reported than required. When
+  it is required, make it "not worse than the previous model by more than the
+  margin", so a refactor passes on a tie.
+- Take the margin from the spread of the loss difference across folds and
+  across seeds. A margin lowers the chance of a pass by luck on each try. It
+  does not bound that chance over many tries.
+- Require a calibration check only with a band sized to the validation set. A
+  90% interval scored on 60 points has a standard error near 4 points, so a
+  band of 5 points fails a calibrated model about one time in eight.
+
+A ladder of models, one rung per job, is a convention of the project. The
+factory keeps no state between jobs. The previous rung is the model at
+`git merge-base "$FACTORY_BASE" HEAD`: the check script exports that tree,
+scores it in its own process on the same observations as the candidate, and
+compares. That costs a second fit per run. A project that cannot pay it has a
+person record the merged rung's score in the protected folder at merge time.
+Keep one rung issue open at a time and file the next after the merge, because
+the factory builds every issue against the current base.
+
 **`factory/PROJECT.md`.** Every agent reads it. Fill the four headings in a few
 lines each:
 
@@ -203,8 +288,16 @@ lines each:
 - Setting up a fresh worktree. Include how to commit so the repo's git hooks
   find their tools.
 - Commands: lint, and how to run one test file.
-- Modeling hot spots: where the likelihoods, priors, transforms, estimators
-  and causal claims live.
+- Modeling hot spots: where a small change gives wrong numbers, and the
+  diagnostics that count for the project's models with the values that are
+  good enough. The modeling reviewer holds every branch to this section, and
+  the factory's own prompts name no paradigm, so write the paradigm's checks
+  here. For a Bayesian project, for example: the likelihood fits the data
+  type; priors are stated and plausible on the outcome scale; R-hat, ESS and
+  divergences are reported and within the project's limits; `log_prob` and
+  sampling agree; plates and dims match the data; no test needs a long MCMC
+  run. For a machine learning project: the gap between training and
+  validation error, and the baseline every model is compared with.
 
 Take the content from the project's own docs. Do not invent commands.
 
@@ -380,6 +473,20 @@ when a check fails. Tell the user what is broken when you cannot.
    ```
 
    When this fails, the factory can never pass a job.
+
+   When `model_check_command` is set, run it too in that worktree, after
+   `checks.sh` and before the last line removes the worktree:
+
+   ```bash
+   export FACTORY_VERDICT="$(mktemp -d)/verdict.json"
+   FACTORY_BASE=$(git rev-parse HEAD~1) <model_check_command>   # exits 0
+   python3 -m json.tool "$FACTORY_VERDICT"                      # no required check has the status "fail"
+   git status --porcelain                                       # prints nothing
+   ```
+
+   A required check that fails on the base branch fails every job for
+   something the job did not cause. Note how long the command took: twice
+   that, plus the hooks and the tests, must fit in `checks_timeout_seconds`.
 2. `factory/bin/job queue` runs without an error.
 3. `factory/bin/gate` with no argument prints its usage and exits 2. That
    proves the entry point finds its package.
@@ -471,6 +578,11 @@ To bring an installed factory up to date:
 3. Never touch the three project files: `factory/config.json`,
    `factory/checks.sh` and `factory/PROJECT.md`. When the template's
    `config.json` has a new key, tell the user and let them add it.
+   `model_check_command` and `model_check_skip` are optional: the gate reads a
+   config without them as one with no model check.
+4. The modeling reviewer names the checks of no paradigm any more. It reads
+   them from `## Modeling hot spots` in `factory/PROJECT.md`. Tell the user to
+   add the project's diagnostics there. Step 2 has an example.
 
 In local mode, do this in the main checkout and run step 6 again.
 
