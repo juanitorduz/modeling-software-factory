@@ -28,3 +28,8 @@ How to commit so the repo's git hooks find their tools. For example,
 The places where a small change gives wrong numbers: parameterizations this
 project uses, shape and dim conventions, scaling done at fit and at predict,
 seeds, and the slow tests to leave out of a test scope.
+
+The diagnostics that count for this project's models, and the value of each
+that is good enough. The modeling reviewer holds every branch to this list.
+Name the checks of the project's own paradigm here: the factory's prompts name
+none.
