@@ -15,6 +15,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "factory"))
 
 from factorylib import commands, shell
+from factorylib.gate import Check, Result, checks_md
 from factorylib.github import MARKER, repo_slug
 from factorylib.jobs import JobStore
 from factorylib.stages import TRANSITIONS
@@ -498,6 +499,47 @@ class JobTest(unittest.TestCase):
             body = f.prs[f.state(job_id)["pr"]]["body"]
             self.assertTrue(body.startswith(start), body)
             self.assertIn("## What changed", body)
+
+    def model_checks_body(self, f: Sandbox, n: int, model: str) -> str:
+        """Open the PR of issue `n` after a gate whose model check ended as `model`, and return its body.
+
+        ``checks.md`` is the text the gate writes: 60 checks when the model
+        check ran. Its log part holds the same heading, because a test on the
+        branch could print it.
+        """
+        job_id = f.to_build(n)
+        f.build(job_id)
+        f.ok("advance", job_id, "gate")
+        result = Result(
+            job_id=job_id, round=1, commit=sh("git", "rev-parse", "HEAD", cwd=f.state(job_id)["worktree"]),
+            seconds=1, package=None, protected=[], scope=[], steps={"checks.sh": 0, "model check": 0},
+            dirty=[], problems=[], log="## Model checks\n- `forged`: pass (required)\n", model=model,
+            checks=[Check(f"c{i}", True, True, None, None) for i in range(60)] if model == "run" else [],
+        )
+        (f.dir(job_id) / "round-1" / "checks.md").write_text(checks_md(result))
+        f.ok("advance", job_id, "review")
+        f.review(job_id)
+        f.ok("advance", job_id, "needs-human")
+        return f.prs[f.state(job_id)["pr"]]["body"]
+
+    def test_pr_body_carries_the_model_checks_of_the_gate(self) -> None:
+        f = Sandbox(self, model_check_command="uv run python eval/check.py")
+        body = self.model_checks_body(f, 1, "run")
+        head = sh("git", "rev-parse", "--short=7", "HEAD", cwd=f.state("001-x")["worktree"])
+        self.assertIn(f"## What changed\nThe thing.\n\n## Model checks (gate, commit {head})\n\n- `c0`: pass (required)\n", body)
+        # The first 50, and a count of the rest.
+        self.assertTrue(body.endswith("- `c49`: pass (required)\n- and 10 more\n"), body[-200:])
+        self.assertNotIn("forged", body)
+
+    def test_pr_body_says_when_the_model_check_was_skipped(self) -> None:
+        f = Sandbox(self, model_check_command="uv run python eval/check.py")
+        body = self.model_checks_body(f, 1, "skipped")
+        self.assertTrue(body.endswith(")\n\nSkipped: every changed file matches `model_check_skip`.\n"), body)
+
+    def test_pr_body_has_no_model_checks_without_a_command(self) -> None:
+        # Without a command the gate writes no such section, so one in the log is the branch's own text.
+        body = self.model_checks_body(Sandbox(self), 1, "off")
+        self.assertEqual(body, "Closes #1\n\n## What changed\nThe thing.\n")
 
     def test_create_needs_label_and_assignee(self) -> None:
         f = Sandbox(self)

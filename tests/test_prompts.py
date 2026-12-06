@@ -1,5 +1,6 @@
-"""Checks on the prompt files: the wrappers match the roles, and no upstream text is left."""
+"""Checks on the prompt files: the wrappers match the roles, no upstream text is left, no paradigm is named."""
 
+import re
 import unittest
 from pathlib import Path
 
@@ -55,6 +56,12 @@ STALE = [
     "--label factory", "gh pr create", "git push -u", "push, and", "opens the draft PR",
     "agent-browser", "merge-checks", "reviewer-ux", "reviewer-ui", "run_in_background",
 ]
+# Words of one modeling paradigm. The factory's own files name none of them: a project says
+# what counts for its models in `## Modeling hot spots` of its PROJECT.md. A match is bounded
+# by non-letters, so `rhat_max` is one, and "templates", "priority" and "process" are not.
+PARADIGM = re.compile(
+    r"(?<![a-z])(likelihoods?|priors?|posteriors?|r-?hat|ess|mcmc|nuts|hmc|divergences?|plates?"
+    r"|log_prob|logsumexp|jacobians?)(?![a-z])", re.I)
 
 
 type Meta = dict[str, str | list[str]]
@@ -63,6 +70,14 @@ type Meta = dict[str, str | list[str]]
 def names(folder: Path) -> list[str]:
     """Return the names of the Markdown files in `folder`, without the suffix."""
     return sorted(p.stem for p in folder.glob("*.md"))
+
+
+def prompt_files() -> list[Path]:
+    """Return the orchestrator skill, the role prompts and the agent wrappers of both harnesses."""
+    files = [SKILL] + sorted(ROLES.glob("*.md"))
+    for harness in HARNESSES:
+        files += sorted((ROOT / harness / "agents").glob("*.md"))
+    return files
 
 
 def parse(path: Path) -> tuple[Meta, str]:
@@ -133,14 +148,24 @@ class PromptTests(unittest.TestCase):
                     self.assertEqual(meta.get(skills_key, []), want)
 
     def test_no_stale_text(self) -> None:
-        files = [SKILL] + sorted(ROLES.glob("*.md"))
-        for harness in HARNESSES:
-            files += sorted((ROOT / harness / "agents").glob("*.md"))
-        for path in files:
+        for path in prompt_files():
             text = path.read_text()
             for stale in STALE:
                 with self.subTest(file=str(path.relative_to(ROOT)), stale=stale):
                     self.assertNotIn(stale, text)
+
+    def test_no_paradigm_words(self) -> None:
+        factory = ROOT / "factory"
+        code = sorted((factory / "factorylib").glob("*.py")) + [factory / "bin" / "gate", factory / "bin" / "job"]
+        for path in [*prompt_files(), *code, factory / "PROJECT.md"]:
+            with self.subTest(file=str(path.relative_to(ROOT))):
+                self.assertEqual(PARADIGM.findall(path.read_text()), [])
+
+    def test_the_paradigm_pattern(self) -> None:
+        found = PARADIGM.findall("Priors, the likelihood, R-hat, rhat_max, ess_bulk, ESS, `log_prob`, plates")
+        self.assertEqual([word.lower() for word in found],
+                         ["priors", "likelihood", "r-hat", "rhat", "ess", "ess", "log_prob", "plates"])
+        self.assertEqual(PARADIGM.findall("templates, priority, process, unless"), [])
 
 
 if __name__ == "__main__":

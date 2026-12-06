@@ -15,6 +15,8 @@
   "code_patterns": ["*.py"],
   "python": "uv run python",
   "package": "__PACKAGE__",
+  "model_check_command": null,
+  "model_check_skip": [],
   "checks_timeout_seconds": 1200,
   "protected_paths": ["factory/*", ".claude/*", ".omp/*", ".github/*", ".pre-commit-config.yaml"],
   "prices_usd_per_mtok": {

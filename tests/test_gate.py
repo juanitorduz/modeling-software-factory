@@ -6,6 +6,7 @@ subprocess. Nothing touches the network.
 
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -15,12 +16,13 @@ import tempfile
 import time
 import unicodedata
 import unittest
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "factory"))
 
-from factorylib.gate import USAGE, Result, checks_md, headline, run_child
+from factorylib.gate import USAGE, Check, Result, check_line, checks_md, headline, read_verdict, run_child
 
 type ConfigValue = str | int | list[str] | None
 
@@ -34,6 +36,18 @@ sys.exit(int(os.environ.get("RECORD_EXIT", "0")))
 """
 
 CHECKS_OK = ': "${FACTORY_BASE:?}"\necho "checks ran, base=$FACTORY_BASE"\n'
+
+MODEL_CHECK = """\
+import os, sys
+path = os.environ["FACTORY_VERDICT"]
+print("model check ran, base=" + os.environ["FACTORY_BASE"], "verdict=" + path, "exists=" + str(os.path.exists(path)))
+if "VERDICT" in os.environ:
+    with open(path, "w") as f:
+        f.write(os.environ["VERDICT"])
+sys.exit(int(os.environ.get("MODEL_EXIT", "0")))
+"""
+
+FIT_OK: dict[str, object] = {"name": "fit_ok", "required": True, "status": "pass", "value": 1.01, "threshold": 1.05}
 
 SCOPE_EXAMPLE = (
     "# Add things\n\n## Test scope\n```\n"
@@ -59,6 +73,11 @@ BASE_FILES = {
 def scope(*lines: str) -> str:
     """Write a spec whose test scope holds `lines`."""
     return "# Title\n\n## Test scope\n```\n" + "\n".join(lines) + "\n```\n"
+
+
+def verdict_json(*checks: Mapping[str, object]) -> str:
+    """Write a verdict that holds `checks`, as a model check command does."""
+    return json.dumps({"checks": list(checks)})
 
 
 def install_gate(root: Path) -> Path:
@@ -194,6 +213,16 @@ class GateTest(unittest.TestCase):
     def checks(self, body: str) -> None:
         """Write the stub ``checks.sh`` of the main checkout."""
         (self.main / "factory" / "checks.sh").write_text("#!/usr/bin/env bash\n" + body)
+
+    def model_check(self, **over: ConfigValue) -> None:
+        """Set the model check to a stub that writes ``$VERDICT`` where the gate says, then apply `over`."""
+        stub = self.tmp / "model.py"
+        stub.write_text(MODEL_CHECK)
+        self.config(**{"model_check_command": f"{shlex.quote(sys.executable)} {shlex.quote(str(stub))}", **over})
+
+    def round_file(self, name: str) -> str:
+        """Read a file the gate wrote for round 1."""
+        return (self.job_dir / "round-1" / name).read_text()
 
     def gate_cmd(self, *args: str) -> list[str]:
         """Build the command that starts the gate on job ``j1`` with this interpreter."""
@@ -606,6 +635,142 @@ class GateTest(unittest.TestCase):
         self.assertFalse(path0.startswith(str(cache) + os.sep), path0)
         self.assertEqual(list((self.main / "factory").rglob("__pycache__")), [])
 
+    def test_model_check_passes_and_lists_the_checks(self) -> None:
+        self.commit({"pkg/a.py": "A = 2\n"})
+        self.model_check()
+        optional: dict[str, object] = {"name": "beats_previous", "required": False, "status": "fail"}
+        res = self.run_gate(VERDICT=verdict_json(FIT_OK, optional))
+        self.assert_verdict(res, "PASS")
+        checks_md = self.round_file("checks.md")
+        self.assertIn("- Model check: exit 0\n", checks_md)
+        self.assertIn("## Model checks\n"
+                      "- `fit_ok`: pass (required), value 1.01, threshold 1.05\n"
+                      "- `beats_previous`: fail (optional)\n\n## Log\n", checks_md)
+        log = self.round_file("checks.log")
+        self.assertIn("gate: model check: `fit_ok`: pass (required), value 1.01, threshold 1.05\n", log)
+        # It ran after the tests, with the base ref and a verdict path that did not exist yet.
+        self.assertLess(log.index("recorder.py"), log.index("model.py"))
+        ran = re.search(r"model check ran, base=origin/main verdict=(.+) exists=False", log)
+        assert ran is not None, log
+        # The path is outside the worktree and the job folder, and it is gone after the gate.
+        # Real paths: the temp folder of macOS is reached through a symlink.
+        path = Path(os.path.realpath(ran.group(1)))
+        self.assertFalse(path.exists())
+        self.assertFalse(path.is_relative_to(self.wt) or path.is_relative_to(self.main), path)
+
+    def test_check_mode_prints_every_model_check_and_writes_nothing(self) -> None:
+        self.commit({"pkg/a.py": "A = 2\n"})
+        self.model_check()
+        before = self.snapshot()
+        many = verdict_json(*({"name": f"c{i}", "required": True, "status": "pass"} for i in range(60)))
+        res = self.run_gate("--check", VERDICT=many)
+        self.assert_verdict(res, "PASS")
+        # More checks than the 40 log lines that --check prints, and the first one is still there.
+        self.assertIn("gate: model check: `c0`: pass (required)\n", res.stdout)
+        self.assertIn("gate: model check: `c59`: pass (required)\n", res.stdout)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_model_check_fails_and_names_the_reason(self) -> None:
+        self.commit({"pkg/a.py": "A = 2\n"})
+        self.model_check()
+        failed = verdict_json({**FIT_OK, "status": "fail", "value": 1.2},
+                              {"name": "calibrated", "required": True, "status": "fail"},
+                              {"name": "beats_previous", "required": False, "status": "fail"})
+        cases = {
+            "non-zero exit": ({"MODEL_EXIT": "3", "VERDICT": verdict_json(FIT_OK)}, "model check failed with exit 3"),
+            "no file": ({}, "model check: the command wrote no verdict to $FACTORY_VERDICT"),
+            "not JSON": ({"VERDICT": "{"}, "model check: the verdict could not be read as JSON"),
+            "required checks": ({"VERDICT": failed}, "model check: required checks failed: fit_ok, calibrated"),
+        }
+        for name, (env, problem) in cases.items():
+            with self.subTest(name):
+                res = self.run_gate(**env)
+                self.assert_verdict(res, "FAIL")
+                self.assertIn(problem, res.stdout)
+                self.assertIn(f"- {problem}\n", self.round_file("checks.md"))
+        # The builder gets the numbers of a check that failed.
+        self.assertIn("- `fit_ok`: fail (required), value 1.2, threshold 1.05\n", self.round_file("checks.md"))
+
+        self.config(model_check_command='bash -c "sleep 5" sh', checks_timeout_seconds=2)
+        res = self.run_gate()
+        self.assert_verdict(res, "FAIL")
+        self.assertIn("model check timed out, the limit is 2s for the whole gate", res.stdout)
+        self.assertIn("- Model check: timed out\n", self.round_file("checks.md"))
+
+    def test_model_check_does_not_run_after_a_failed_step(self) -> None:
+        def protected() -> dict[str, str]:
+            """Change a protected path. Nothing of the branch runs after that."""
+            self.commit({".github/workflows/x.yml": "on: push\n"})
+            return {}
+
+        def failing_test() -> dict[str, str]:
+            """Make the test command fail."""
+            self.commit({"pkg/a.py": "A = 2\n"})
+            return {"RECORD_EXIT": "1"}
+
+        for change in (protected, failing_test):
+            with self.subTest(change.__name__):
+                self.reset()
+                self.model_check()
+                res = self.run_gate(VERDICT=verdict_json(FIT_OK), **change())
+                self.assert_verdict(res, "FAIL")
+                checks_md = self.round_file("checks.md")
+                self.assertIn("- Model check: not run\n", checks_md)
+                self.assertIn("## Model checks\nNo verdict was read.\n\n## Log\n", checks_md)
+                self.assertNotIn("model check ran", self.round_file("checks.log"))
+
+    def test_model_check_is_skipped_only_when_every_changed_file_matches(self) -> None:
+        ok = verdict_json(FIT_OK)
+        self.model_check(model_check_skip=["docs/*", "*.md"])
+        self.commit({"docs/notes.md": "notes\n", "README.md": "more\n"})
+        self.spec(scope("none: docs only"))
+        res = self.run_gate(VERDICT=ok)
+        self.assert_verdict(res, "PASS")
+        checks_md = self.round_file("checks.md")
+        self.assertIn("- Model check: skipped, every changed file matches `model_check_skip`\n", checks_md)
+        # The builder sees the skip in the output of --check too, which is the end of the log.
+        self.assertIn("gate: model check skipped, every changed file matches `model_check_skip`\n",
+                      self.round_file("checks.log"))
+        self.assertIn("## Model checks\nSkipped: every changed file matches `model_check_skip`.\n\n## Log\n", checks_md)
+        self.assertNotIn("model check ran", self.round_file("checks.log"))
+
+        # One file outside the patterns is enough to run it.
+        self.commit({"pkg/a.py": "A = 2\n"})
+        self.spec(scope("tests/test_a.py"))
+        self.assert_verdict(self.run_gate(VERDICT=ok), "PASS")
+        self.assertIn("model check ran", self.round_file("checks.log"))
+
+        # With no pattern it runs on every job.
+        self.reset()
+        self.model_check(model_check_skip=[])
+        self.commit({"docs/notes.md": "notes\n"})
+        self.spec(scope("none: docs only"))
+        self.assert_verdict(self.run_gate(VERDICT=ok), "PASS")
+        self.assertIn("model check ran", self.round_file("checks.log"))
+
+    def test_no_model_check_without_a_command(self) -> None:
+        self.commit({"pkg/a.py": "A = 2\n"})
+        for command in (None, ""):
+            with self.subTest(command=command):
+                # The skip patterns are not read either.
+                self.config(model_check_command=command, model_check_skip="not read")
+                self.assert_verdict(self.run_gate(), "PASS")
+                self.assertNotIn("Model check", self.round_file("checks.md"))
+
+    def test_model_check_config_of_the_wrong_type_stops_the_gate(self) -> None:
+        self.commit({"pkg/a.py": "A = 2\n"})
+        # A string would be read as one pattern per letter, and its `*` would skip every job.
+        # A command that is blank, or has a quote that never closes, cannot be started.
+        for over in ({"model_check_skip": "docs/*"}, {"model_check_command": ["true"]},
+                     {"model_check_command": "   "}, {"model_check_command": "python 'x"}):
+            with self.subTest(over):
+                self.model_check(**over)
+                res = self.run_gate()
+                self.assertEqual((res.returncode, res.stdout), (2, ""))
+                self.assertTrue(res.stderr.startswith("gate: "), res.stderr)
+                self.assertNotIn("Traceback", res.stderr)
+                self.assertEqual(self.command_calls(), [])
+
 
 PASSED = Result(
     job_id="j1", round=2, commit="0123456789abcdef0123456789abcdef01234567", seconds=7,
@@ -703,6 +868,109 @@ class TextTest(unittest.TestCase):
         self.assertIn("```\nline 21\n", text)
         self.assertNotIn("line 20\n", text)
         self.assertTrue(text.endswith("line 100\n```\n"))
+
+    def test_checks_md_lists_the_model_checks(self) -> None:
+        ran = replace(PASSED, model="run", steps={**PASSED.steps, "model check": 0},
+                      checks=[Check("fit_ok", True, True, 1.01, 1.05), Check("beats_previous", False, False, None, None)])
+        text = checks_md(ran)
+        self.assertIn("- Import check: exit 0\n- Model check: exit 0\n- Uncommitted files: none\n", text)
+        self.assertIn('- `tests/test_b.py -k "x or y"`: exit 0\n\n'
+                      "## Model checks\n"
+                      "- `fit_ok`: pass (required), value 1.01, threshold 1.05\n"
+                      "- `beats_previous`: fail (optional)\n\n"
+                      "## Log\n", text)
+        # The log part grows with the checks, so their lines do not push the commands' output out.
+        self.assertIn("## Log\nLast 82 lines of checks.log:\n", text)
+
+    def test_checks_md_says_when_the_model_check_gave_no_verdict(self) -> None:
+        skipped = checks_md(replace(PASSED, model="skipped"))
+        self.assertIn("- Model check: skipped, every changed file matches `model_check_skip`\n", skipped)
+        self.assertIn("## Model checks\nSkipped: every changed file matches `model_check_skip`.\n\n## Log\n", skipped)
+        failed = checks_md(replace(PASSED, model="run", steps={**PASSED.steps, "model check": 3},
+                                   problems=["model check failed with exit 3"]))
+        self.assertIn("- Model check: exit 3\n", failed)
+        self.assertIn("## Model checks\nNo verdict was read.\n\n## Log\n", failed)
+
+
+class VerdictTest(unittest.TestCase):
+    """`read_verdict` and `check_line` on files in a temp folder."""
+
+    def setUp(self) -> None:
+        """Make the folder the verdict is written to."""
+        self.path = Path(tempfile.mkdtemp()) / "verdict.json"
+        self.addCleanup(shutil.rmtree, self.path.parent, True)
+
+    def reason(self, text: str) -> str:
+        """Write `text` as the verdict and return why `read_verdict` refuses it."""
+        self.path.write_text(text)
+        with self.assertRaises(ValueError) as refused:
+            read_verdict(self.path)
+        return str(refused.exception)
+
+    def test_a_valid_verdict(self) -> None:
+        self.path.write_text(json.dumps({
+            "checks": [{**FIT_OK, "name": "fit.ok-1", "value": 1, "note": "other keys are ignored"},
+                       {"name": "beats_previous", "required": False, "status": "fail", "value": None}],
+            "metrics": {"primary": 0.42},
+        }))
+        checks = read_verdict(self.path)
+        self.assertEqual(checks, [Check("fit.ok-1", True, True, 1, 1.05),
+                                  Check("beats_previous", False, False, None, None)])
+        self.assertEqual([check_line(c) for c in checks],
+                         ["`fit.ok-1`: pass (required), value 1, threshold 1.05", "`beats_previous`: fail (optional)"])
+        # Twelve significant digits: enough to show a value that missed its threshold by little.
+        self.assertEqual(check_line(Check("a", True, False, 0.5500004, 0.55)),
+                         "`a`: fail (required), value 0.5500004, threshold 0.55")
+        self.assertEqual(check_line(Check("b", True, True, 1250001, 1 / 3)),
+                         "`b`: pass (required), value 1250001, threshold 0.333333333333")
+
+    def test_no_file_and_a_folder_are_no_verdict(self) -> None:
+        with self.assertRaises(ValueError) as refused:
+            read_verdict(self.path)
+        self.assertEqual(str(refused.exception), "the command wrote no verdict to $FACTORY_VERDICT")
+        self.path.mkdir()
+        with self.assertRaises(ValueError):
+            read_verdict(self.path)
+
+    def test_a_verdict_that_is_not_one(self) -> None:
+        not_json = "the verdict could not be read as JSON"
+        no_list = "the verdict needs a non-empty `checks` list"
+        cases = {"{": not_json, "[" * 100_000: not_json, "": not_json,
+                 "[]": no_list, "{}": no_list, '{"checks": []}': no_list, '{"checks": {"a": 1}}': no_list,
+                 '{"checks": [1]}': "check 1 is not an object"}
+        for text, reason in cases.items():
+            with self.subTest(text[:20]):
+                self.assertEqual(self.reason(text), reason)
+
+    def test_a_check_with_a_bad_field(self) -> None:
+        def one(**over: object) -> str:
+            """Write a verdict with one check: a valid one, changed by `over`."""
+            return json.dumps({"checks": [{**FIT_OK, **over}]})
+
+        def without(key: str) -> str:
+            """Write a verdict with one check that lacks `key`."""
+            return json.dumps({"checks": [{k: v for k, v in FIT_OK.items() if k != key}]})
+
+        name = "check 1: `name` must be 1 to 64 letters, digits, `_`, `.` or `-`"
+        required = "check 1: `required` must be true or false"
+        status = 'check 1: `status` must be "pass" or "fail"'
+        value = "check 1: `value` must be a finite number"
+        cases = [
+            (without("name"), name), (one(name=1), name), (one(name=""), name), (one(name="a b"), name),
+            (one(name="@team"), name), (one(name="a\n"), name), (one(name="x" * 65), name),
+            (without("required"), required), (one(required="false"), required), (one(required=1), required),
+            (without("status"), status), (one(status="warn"), status), (one(status=True), status),
+            (one(value=True), value), (one(value="1.0"), value), (one(value=10**400), value),
+            (one().replace("1.01", "NaN"), value), (one().replace("1.01", "Infinity"), value),
+            (one().replace("1.01", "1e999"), value),
+            (one(threshold=[1]), "check 1: `threshold` must be a finite number"),
+        ]
+        for text, reason in cases:
+            with self.subTest(text):
+                self.assertEqual(self.reason(text), reason)
+        # The number in the reason is the place of the check in the list.
+        second = json.dumps({"checks": [FIT_OK, {**FIT_OK, "status": "skip"}]})
+        self.assertEqual(self.reason(second), 'check 2: `status` must be "pass" or "fail"')
 
 
 class ChildTest(unittest.TestCase):
