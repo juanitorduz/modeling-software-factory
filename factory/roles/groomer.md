@@ -42,9 +42,9 @@ sub-agents, so skip the parts of the skill that do.
   a first slice that is useful on its own and put the rest under Out of
   scope.
 - When the request is for a model or a change to one, the design names the
-  prediction task, the primary metric with its direction, the baseline, and
-  for a causal question the estimand. Where `PROJECT.md` and the code settle
-  none of these, it is a decision for the user.
+  prediction task, the primary metric and whether higher or lower is better,
+  the baseline, and for a causal question the estimand. Each one that
+  `PROJECT.md` and the code do not settle is a decision for the user.
 
 ## Write design.md
 

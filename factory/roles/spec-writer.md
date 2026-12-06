@@ -109,10 +109,12 @@ right:
   or natural scale). At least one acceptance criterion must be a numerical
   check against an independent reference: a closed form, scipy, or recovery of
   a simulated parameter. When the job adds or changes a model and the project
-  has a model check (`model_check_command` in config.json), also name the
-  primary metric with its direction and the baseline the model is compared
+  has a model check (`model_check_command` in
+  `<main checkout>/factory/config.json`), also name the primary metric,
+  whether higher or lower is better, and the baseline the model is compared
   with. The thresholds are the model check's, so don't restate them as
-  criteria.
+  criteria. When the project builds its models as a ladder, say which rung
+  the job adds.
 - Never require a change to a file matching `protected_paths` in
   `<main checkout>/factory/config.json`: the gate fails any branch that touches
   one.

@@ -123,15 +123,14 @@ fails when a protected path changed, when the scope is missing or too wide,
 when a test fails, when a required model check fails, or when the hooks leave
 the tree dirty.
 
-A project can also have the gate judge its models. `model_check_command` in
-`factory/config.json` names a command of the project that fits and scores the
-model and writes a verdict: a list of checks, each required or optional, each
-passed or failed. The gate fails the branch on a required check that failed,
-and copies the checks into `checks.md` and the draft pull request. The factory
-computes no check and names no modeling paradigm. What the modeling reviewer
-looks for in a project's models is written in `## Modeling hot spots` of that
-project's `factory/PROJECT.md`. `INSTALL.md` has the verdict format, what to
-protect and the limits.
+The model check is optional. `model_check_command` in `factory/config.json`
+names a command of the project that fits and scores the model and writes a
+verdict: a list of checks, each required or optional, each passed or failed.
+The gate copies the checks into `checks.md` and the draft pull request. The
+factory computes none of the checks and names no modeling paradigm. A project
+writes what the modeling reviewer looks for under `## Modeling hot spots` in
+its `factory/PROJECT.md`. `INSTALL.md` has the verdict format, what to protect
+and the limits.
 
 Only `factory/bin/job` talks to GitHub for the factory. No agent pushes or
 runs `gh`.
@@ -365,7 +364,7 @@ changed in December 2026 by Juan Orduz. The changes:
 - **Gate.** It runs the repo's hooks on the changed files plus the tests the
   spec names, under one timeout. Upstream ran the project's full checks.
 - **Model check.** The gate can run a project's model check and fail the
-  branch on its verdict. The role prompts name no modeling paradigm; a project
+  branch on its verdict. The role prompts name no modeling paradigm. A project
   writes its own diagnostics into `factory/PROJECT.md`.
 - **Fork remotes.** Issues and pull requests can live on one remote and job
   branches on another.

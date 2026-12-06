@@ -61,8 +61,8 @@ loaded with you. Follow it.
 - **Model check**: when the project has one (`model_check_command` in
   `<main checkout>/factory/config.json`), no code on the branch reads
   `FACTORY_VERDICT` or writes the verdict, and the branch reads the files the
-  check is judged by only through the project's own loader. Either one is a
-  Must fix.
+  model is judged by only through the project's own data loader. A branch
+  that breaks either rule is a Must fix.
 - **Commits**: short one-line messages and nothing stray committed. Trailers
   and attribution (`Co-Authored-By` and the like) are the builder's, not
   yours: never compare them with your own session's attribution or ask for

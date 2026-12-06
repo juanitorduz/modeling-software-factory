@@ -650,7 +650,7 @@ class GateTest(unittest.TestCase):
         self.assertIn("gate: model check: `fit_ok`: pass (required), value 1.01, threshold 1.05\n", log)
         # It ran after the tests, with the base ref and a verdict path that did not exist yet.
         self.assertLess(log.index("recorder.py"), log.index("model.py"))
-        ran = re.search(r"model check ran, base=origin/main verdict=(\S+) exists=False", log)
+        ran = re.search(r"model check ran, base=origin/main verdict=(.+) exists=False", log)
         assert ran is not None, log
         # The path is outside the worktree and the job folder, and it is gone after the gate.
         # Real paths: the temp folder of macOS is reached through a symlink.
@@ -728,6 +728,9 @@ class GateTest(unittest.TestCase):
         self.assert_verdict(res, "PASS")
         checks_md = self.round_file("checks.md")
         self.assertIn("- Model check: skipped, every changed file matches `model_check_skip`\n", checks_md)
+        # The builder sees the skip in the output of --check too, which is the end of the log.
+        self.assertIn("gate: model check skipped, every changed file matches `model_check_skip`\n",
+                      self.round_file("checks.log"))
         self.assertIn("## Model checks\nSkipped: every changed file matches `model_check_skip`.\n\n## Log\n", checks_md)
         self.assertNotIn("model check ran", self.round_file("checks.log"))
 
@@ -757,7 +760,9 @@ class GateTest(unittest.TestCase):
     def test_model_check_config_of_the_wrong_type_stops_the_gate(self) -> None:
         self.commit({"pkg/a.py": "A = 2\n"})
         # A string would be read as one pattern per letter, and its `*` would skip every job.
-        for over in ({"model_check_skip": "docs/*"}, {"model_check_command": ["true"]}):
+        # A command that is blank, or has a quote that never closes, cannot be started.
+        for over in ({"model_check_skip": "docs/*"}, {"model_check_command": ["true"]},
+                     {"model_check_command": "   "}, {"model_check_command": "python 'x"}):
             with self.subTest(over):
                 self.model_check(**over)
                 res = self.run_gate()
@@ -874,6 +879,8 @@ class TextTest(unittest.TestCase):
                       "- `fit_ok`: pass (required), value 1.01, threshold 1.05\n"
                       "- `beats_previous`: fail (optional)\n\n"
                       "## Log\n", text)
+        # The log part grows with the checks, so their lines do not push the commands' output out.
+        self.assertIn("## Log\nLast 82 lines of checks.log:\n", text)
 
     def test_checks_md_says_when_the_model_check_gave_no_verdict(self) -> None:
         skipped = checks_md(replace(PASSED, model="skipped"))
@@ -911,9 +918,11 @@ class VerdictTest(unittest.TestCase):
                                   Check("beats_previous", False, False, None, None)])
         self.assertEqual([check_line(c) for c in checks],
                          ["`fit.ok-1`: pass (required), value 1, threshold 1.05", "`beats_previous`: fail (optional)"])
-        # Six significant digits, so a line stays short.
-        self.assertEqual(check_line(Check("a", True, True, 1234567.891, 1e-9)),
-                         "`a`: pass (required), value 1.23457e+06, threshold 1e-09")
+        # Twelve significant digits: enough to show a value that missed its threshold by little.
+        self.assertEqual(check_line(Check("a", True, False, 0.5500004, 0.55)),
+                         "`a`: fail (required), value 0.5500004, threshold 0.55")
+        self.assertEqual(check_line(Check("b", True, True, 1250001, 1 / 3)),
+                         "`b`: pass (required), value 1250001, threshold 0.333333333333")
 
     def test_no_file_and_a_folder_are_no_verdict(self) -> None:
         with self.assertRaises(ValueError) as refused:

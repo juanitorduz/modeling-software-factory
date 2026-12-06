@@ -51,15 +51,15 @@ except that step 7 always runs.
    non-zero exit fails.
 6. The model check, when `model_check_command` is set: the command runs with
    FACTORY_BASE set to the base ref and FACTORY_VERDICT set to a path that
-   does not exist yet. It writes its verdict there as JSON,
-   {"checks": [{"name", "required", "status", "value", "threshold"}]}, and
-   exits 0. The gate fails when the command fails, when the verdict is missing
-   or invalid, and when a check with "required": true has the status "fail".
-   The step is skipped when `model_check_skip` holds patterns and every
-   changed file matches one.
+   does not exist yet. It writes its verdict there as JSON, an object whose
+   "checks" is a list of objects with "name", "required", "status" and,
+   optionally, "value" and "threshold", and exits 0. The gate fails when the
+   command fails, when the verdict is missing or invalid, and when a check
+   with "required": true has the status "fail". The step is skipped when
+   `model_check_skip` holds patterns and every changed file matches one.
 7. Fail when the tree is dirty, and name the files. They stay in place.
 
-The gate never runs a full test suite, and it computes no check of its own."""
+The gate never runs a full test suite, and it computes none of the model checks itself."""
 
 TAIL = 80
 CHECK_TAIL = 40
@@ -399,11 +399,16 @@ def run_steps(factory: Factory, job_id: str, round: int, worktree: str,
     timeout = config["checks_timeout_seconds"]
     model_command = config.get("model_check_command")
     skip = config.get("model_check_skip") or []
-    # A string for the patterns would be read letter by letter, and its `*` would match every file.
-    if model_command and not (isinstance(model_command, str) and isinstance(skip, list)
-                              and all(isinstance(pattern, str) for pattern in skip)):
-        die("in factory/config.json, `model_check_command` must be a string or null "
-            "and `model_check_skip` a list of patterns")
+    model_argv: list[str] = []
+    if model_command:
+        try:
+            model_argv = shlex.split(model_command) if isinstance(model_command, str) else []
+        except ValueError:
+            pass  # a quote that never closes
+        # A string for the patterns would be read letter by letter, and its `*` would match every file.
+        if not (model_argv and isinstance(skip, list) and all(isinstance(pattern, str) for pattern in skip)):
+            die("in factory/config.json, `model_check_command` must be a command or null "
+                "and `model_check_skip` a list of patterns")
     start = time.monotonic()
     deadline = start + timeout
     commit = git(worktree, "rev-parse", "HEAD").strip()
@@ -446,14 +451,16 @@ def run_steps(factory: Factory, job_id: str, round: int, worktree: str,
         step("test command on " + line, [*test_command, *tokens])
     model = "off"
     checks: list[Check] = []
-    if model_command and skip and all(matches(path, skip) for _, path in changed):
+    if model_argv and skip and all(matches(path, skip) for _, path in changed):
         model = "skipped"
-    elif model_command:
+        log.append(f"gate: model check skipped, {SKIPPED}\n")
+    elif model_argv:
         model = "run"
-        # A new folder: the verdict does not exist before the command writes it, and nothing of it stays.
-        with tempfile.TemporaryDirectory() as folder:
+        # A new folder: the verdict does not exist before the command writes it, and the folder is
+        # removed afterwards. A file in it that cannot be removed is left there and does not stop the gate.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
             verdict = Path(folder) / "verdict.json"
-            step("model check", shlex.split(model_command),
+            step("model check", model_argv,
                  {**environ, "FACTORY_BASE": base, "FACTORY_VERDICT": str(verdict)})
             if steps.get("model check") == 0:
                 try:
@@ -490,10 +497,11 @@ def last_lines(text: str, count: int) -> str:
 def check_line(check: Check) -> str:
     """Write one check as a line: its name, how it ended, and its numbers when it has them.
 
-    The name is in backticks, so GitHub makes no link of it. A number keeps
-    six significant digits.
+    The name is in backticks, so GitHub does not turn it into a link. A number
+    keeps twelve significant digits, enough to show one that missed its
+    threshold by little.
     """
-    numbers = "".join(f", {label} {number:.6g}"
+    numbers = "".join(f", {label} {number:.12g}"
                       for label, number in (("value", check.value), ("threshold", check.threshold))
                       if number is not None)
     return (f"`{check.name}`: {'pass' if check.passed else 'fail'} "
@@ -541,7 +549,9 @@ def checks_md(result: Result) -> str:
         in the summary and the section Model checks before the log.
     """
     protected, problems, scope, dirty = result.protected, result.problems, result.scope, result.dirty
-    tail = last_lines(result.log, TAIL)
+    # One more line per model check, so the checks do not push the commands' output out of the log part.
+    count = TAIL + len(result.checks)
+    tail = last_lines(result.log, count)
     summary = [
         f"Protected paths: {'changed: ' + ', '.join(protected) if protected else 'none changed'}",
         f"checks.sh: {outcome(result, 'checks.sh')}",
@@ -564,7 +574,7 @@ def checks_md(result: Result) -> str:
         "## Test scope\n"
         + ("\n".join(f"- `{line}`: {outcome(result, 'test command on ' + line)}" for line, _ in scope)
            if scope else "No tests run.")
-        + f"\n\n{model}## Log\nLast {TAIL} lines of checks.log:\n\n```\n{tail}\n```\n"
+        + f"\n\n{model}## Log\nLast {count} lines of checks.log:\n\n```\n{tail}\n```\n"
     )
 
 
