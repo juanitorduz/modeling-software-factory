@@ -92,7 +92,7 @@ spec-writer (opus) -> spec.md, with the test scope
 builder (opus) -> commits in the job's worktree; never pushes
         |            ^
         v            |
-gate (script) -FAIL--+   repo hooks on the changed files, the test command on the test scope
+gate (script) -FAIL--+   repo hooks on the changed files, the test command on the test scope, the model check when one is set
         |            |
         v PASS       |
 reviewers -CHANGES---+   code on every job; modeling and security when intake names them
@@ -117,9 +117,11 @@ most `max_rounds` rounds of build, gate and review (default 3).
 The gate never runs the full test suite. It runs `factory/checks.sh`, which
 sets up the worktree and runs the repo's hooks on the files the branch changed.
 Then it runs the project's test command once for each line under
-`## Test scope` in the job's spec. It fails when a protected path changed,
-when the scope is missing or too wide, when a test fails, or when the hooks
-leave the tree dirty.
+`## Test scope` in the job's spec. When `model_check_command` is set, it then
+runs the project's model check and reads the verdict that command writes. It
+fails when a protected path changed, when the scope is missing or too wide,
+when a test fails, when a required model check fails, or when the hooks leave
+the tree dirty.
 
 Only `factory/bin/job` talks to GitHub for the factory. No agent pushes or
 runs `gh`.
@@ -269,10 +271,10 @@ back on its own. The watch has not yet run on a real job.
 .omp/agents/<role>.md             omp wrapper for each role
 factory/roles/<role>.md           the role prompts, shared by both harnesses
 factory/bin/job                   entry point: the state machine; the only command that talks to GitHub
-factory/bin/gate                  entry point: protected paths, checks.sh, scoped tests, timeout
+factory/bin/gate                  entry point: protected paths, checks.sh, scoped tests, model check, timeout
 factory/factorylib/               the Python package with the code behind the two entry points
 factory/checks.sh                 per project: set up the worktree, run the hooks
-factory/config.json               per project: remotes, labels, test command, limits, prices
+factory/config.json               per project: remotes, labels, test command, model check, limits, prices
 factory/PROJECT.md                per project: what it is, setup, commands, hot spots
 factory/dashboard.html            the board
 factory/LICENSE                   the GPLv3 text that travels with the copied files

@@ -100,9 +100,10 @@ right:
   helper, a doc convention), name it in Context and require it.
 - Include the doc updates the change needs (AGENTS.md and any docs it lists) as
   requirements.
-- The gate runs the repo's hooks on the changed files and the test scope on
-  every round, so don't restate them as criteria. Ask for new tests where the
-  behaviour can be tested, and put their files in the test scope.
+- The gate runs the repo's hooks on the changed files, the test scope and,
+  when the project has one, its model check on every round, so don't restate
+  them as criteria. Ask for new tests where the behaviour can be tested, and
+  put their files in the test scope.
 - When intake's `SURFACES` line names `modeling`: state the model or the
   estimand and its parameterization (rate or scale, precision or variance, log
   or natural scale). At least one acceptance criterion must be a numerical

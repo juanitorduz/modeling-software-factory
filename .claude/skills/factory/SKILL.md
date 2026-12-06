@@ -35,7 +35,7 @@ intake (fable)        → ACCEPT (scope possibly changed) | NEEDS-INFO | REJECT,
                         ACCEPT sets the reviewers: code, plus one per surface intake names
 spec-writer (opus, xhigh) → spec.md, with the test scope the gate runs
 builder (opus, xhigh)  → commits, build.md, pr.md; nothing leaves the machine
-gate (script)         → protected paths, checks.sh, the test command on the spec's test scope; FAIL → builder gets the log, no reviewers spawned
+gate (script)         → protected paths, checks.sh, the test command on the spec's test scope, the model check when one is set; FAIL → builder gets the log, no reviewers spawned
 reviewers (opus, high) → parallel, WAIT FOR ALL; CHANGES → builder → gate → reviewers
 needs-human (script)  → decision.md READY or ESCALATE; pushes the job branch, opens or updates
                         the draft PR, labels the issue. A human reads the PR and merges it.
@@ -70,7 +70,7 @@ refuse to run from there.
 <repo>/factory/roles/<role>.md                 the role prompts, shared by both harnesses
 <repo>/factory/checks.sh                       sets up the worktree and runs the repo's hooks; the gate runs it
 <repo>/factory/bin/job                         the only writer of job.json, and the only code that talks to GitHub
-<repo>/factory/bin/gate                        protected paths, checks.sh, the test command on the test scope → round-N/checks.md
+<repo>/factory/bin/gate                        protected paths, checks.sh, the test command on the test scope, the model check → round-N/checks.md
 <repo>/factory/jobs/<job-id>/job.json          the job's state; the dashboard reads it
 <repo>/factory/jobs/<job-id>/issue.md          the issue, quoted as data
 <repo>/factory/jobs/<job-id>/intake.md         intake's decision, scope, risk, surfaces
@@ -184,7 +184,7 @@ line:
 - FAIL: `factory/bin/job advance <id> build`. If it refuses because this was the
   last round, `factory/bin/job advance <id> needs-human` instead; no PR is
   opened. Otherwise spawn a fresh builder for the next round with
-  `<header> Build round <N>. The gate failed: read round-<N-1>/checks.md and checks.log, fix it, and update build.md and pr.md.`
+  `<header> Build round <N>. The gate failed: read round-<N-1>/checks.md and checks.log, act on it as your role file says, and update build.md and pr.md.`
   No reviewer runs on a failing build.
 
 **review.** Spawn every reviewer in `job.json` `agents.reviewers` **in one

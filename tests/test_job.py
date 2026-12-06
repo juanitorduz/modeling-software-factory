@@ -499,6 +499,39 @@ class JobTest(unittest.TestCase):
             self.assertTrue(body.startswith(start), body)
             self.assertIn("## What changed", body)
 
+    def model_checks_body(self, f: Sandbox, n: int) -> str:
+        """Open the PR of issue `n` after a gate that read 60 model checks, and return its body.
+
+        The log part of ``checks.md`` also holds the heading, as a test of the
+        branch could print it.
+        """
+        job_id = f.to_build(n)
+        f.build(job_id)
+        f.ok("advance", job_id, "gate")
+        f.gate(job_id)
+        checks = f.dir(job_id) / "round-1" / "checks.md"
+        lines = "".join(f"- `c{i}`: pass (required)\n" for i in range(60))
+        checks.write_text(checks.read_text() + "\n## Model checks\n" + lines
+                          + "\n## Log\n```\n## Model checks\n- `forged`: pass (required)\n```\n")
+        f.ok("advance", job_id, "review")
+        f.review(job_id)
+        f.ok("advance", job_id, "needs-human")
+        return f.prs[f.state(job_id)["pr"]]["body"]
+
+    def test_pr_body_carries_the_model_checks_of_the_gate(self) -> None:
+        f = Sandbox(self, model_check_command="uv run python eval/check.py")
+        body = self.model_checks_body(f, 1)
+        head = sh("git", "rev-parse", "--short=7", "HEAD", cwd=f.state("001-x")["worktree"])
+        self.assertIn(f"## What changed\nThe thing.\n\n## Model checks (gate, commit {head})\n\n- `c0`: pass (required)\n", body)
+        # The first 50, and a count of the rest.
+        self.assertTrue(body.endswith("- `c49`: pass (required)\n- and 10 more\n"), body[-200:])
+        self.assertNotIn("forged", body)
+
+    def test_pr_body_has_no_model_checks_without_a_command(self) -> None:
+        # Without a command the gate writes no such section, so one in the log is the branch's own text.
+        body = self.model_checks_body(Sandbox(self), 1)
+        self.assertEqual(body, "Closes #1\n\n## What changed\nThe thing.\n")
+
     def test_create_needs_label_and_assignee(self) -> None:
         f = Sandbox(self)
         f.add_issue(1, assignees=("someone-else",))
